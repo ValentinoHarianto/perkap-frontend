@@ -8,11 +8,12 @@ type IconName =
   | "help" | "history" | "home" | "logout" | "mail" | "menu" | "more"
   | "plus" | "printer" | "scan" | "search" | "settings" | "shield" | "upload" | "users";
 
-type Service = { title: string; category: string; icon: IconName; desc: string; total: number; available: number; time: string; tone: string; serials: string[] };
-type Borrowing = { id: string; email: string; service: string; borrowDate?: string; purpose?: string; file?: string; status: string; submittedAt?: string };
+type Service = { id?: number; title: string; category: string; icon: IconName; desc: string; total: number; available: number; time: string; tone: string; serials: string[] };
+type Borrowing = { id: string; email: string; service: string; borrowDate?: string; purpose?: string; file?: string; serial?: string; status: string; submittedAt?: string };
 type MaintenanceItem = { serial: string; item: string; issue: string; photo: string; reportedAt: string; status: "In Maintenance" | "Inspection"; loanId?: string };
 type HandoverEntry = { time: string; id: string; unit: string; activity: string; condition: string; photo: string };
 type AuditEntry = { time: string; actor: string; activity: string; module: string; target: string };
+type UserRecord = { email: string; name: string; role: Role; unit: string; active: boolean };
 type PhysicalUnitStatus = "Tersedia" | "Direservasi" | "Dipinjam" | "Perawatan";
 type NavItem = { id: string; label: string; icon: IconName };
 
@@ -23,17 +24,22 @@ type Ctx = {
   maintenance: MaintenanceItem[];
   handovers: HandoverEntry[];
   audit: AuditEntry[];
+  users: UserRecord[];
   files: Record<string, string>;
   serialMap: Record<string, string>;
-  submit: (service: string, purpose: string, file: File, borrowDate: string) => Promise<string | null>;
-  setStatus: (id: string, status: string) => void;
-  addMaintenance: (item: MaintenanceItem) => void;
-  updateMaintenance: (serial: string, status: MaintenanceItem["status"]) => void;
-  resolveMaintenance: (serial: string) => void;
-  adjustStock: (service: string, delta: number) => void;
-  editTotal: (service: string, delta: number) => void;
-  addSerial: (service: string, serial: string) => void;
-  addHandover: (entry: HandoverEntry) => void;
+  submit: (service: string, purpose: string, file: File, borrowDate: string) => Promise<{ id?: string; error?: string }>;
+  setStatus: (id: string, status: string) => Promise<void>;
+  openDocument: (id: string) => Promise<void>;
+  addMaintenance: (item: MaintenanceItem) => Promise<void>;
+  updateMaintenance: (serial: string, status: MaintenanceItem["status"]) => Promise<void>;
+  resolveMaintenance: (serial: string) => Promise<void>;
+  adjustStock: (service: string, delta: number) => Promise<void>;
+  editTotal: (service: string, delta: number) => Promise<void>;
+  addSerial: (service: string, serial: string) => Promise<void>;
+  addHandover: (entry: HandoverEntry) => Promise<void>;
+  createUser: (user: { email: string; name: string; unit: string; role: Role }) => Promise<{ ok: boolean; error?: string }>;
+  toggleUserActive: (targetEmail: string, active: boolean) => Promise<void>;
+  deleteUser: (targetEmail: string) => Promise<void>;
   sendFollowup: (loanId: string, to: string, subject: string, message: string) => Promise<{ ok: boolean; sent?: boolean; error?: string }>;
   log: (actor: string, activity: string, module: string, target: string) => void;
 };
@@ -90,12 +96,26 @@ const num = (v: any, d: number) => (v !== undefined && v !== null && v !== "" &&
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const nowLabel = () => new Date().toLocaleString("id-ID", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
 
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const idx = result.indexOf(",");
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error("Gagal membaca file PDF."));
+    reader.readAsDataURL(file);
+  });
+}
+
 function normalizeService(raw: any): Service {
   const title = String(raw?.title ?? raw?.name ?? "Alat");
   const base = staticServices.find((s) => s.title === title);
   const total = num(raw?.total ?? raw?.total_stock, base?.total ?? 1);
   const serials: string[] = Array.isArray(raw?.serials) && raw.serials.length ? raw.serials : base?.serials ?? serialList(title.slice(0, 3).toUpperCase(), total);
   return {
+    id: raw?.id !== undefined && raw?.id !== null ? Number(raw.id) : undefined,
     title,
     category: raw?.category ?? base?.category ?? "Lainnya",
     icon: base?.icon ?? "box",
@@ -116,8 +136,20 @@ function normalizeBorrowing(raw: any): Borrowing {
     borrowDate: raw?.borrowDate ?? raw?.borrow_date ?? undefined,
     purpose: raw?.purpose ?? undefined,
     file: raw?.file ?? undefined,
+    serial: raw?.serial ?? undefined,
     status: raw?.status ?? "Menunggu Verifikasi",
     submittedAt: raw?.submittedAt ?? raw?.submitted_at ?? undefined,
+  };
+}
+
+function normalizeUser(raw: any): UserRecord {
+  const role: Role = raw?.role === "admin" || raw?.role === "staff" ? raw.role : "student";
+  return {
+    email: String(raw?.email ?? ""),
+    name: String(raw?.name || String(raw?.email ?? "").split("@")[0] || "Pengguna"),
+    role,
+    unit: String(raw?.unit || "-"),
+    active: raw?.active === undefined ? true : Boolean(Number(raw.active)),
   };
 }
 
@@ -388,7 +420,7 @@ function AvailabilityCalendarModal({ svc, borrowings, initial, onClose, onSelect
   </section></div>;
 }
 
-function StudentRequestForm({ service, catalog, borrowings, mine, onBack, onSubmit, onDone }: { service: string; catalog: Service[]; borrowings: Borrowing[]; mine: Borrowing[]; onBack: () => void; onSubmit: (purpose: string, file: File, dateStr: string) => Promise<string | null>; onDone: (id: string) => void }) {
+function StudentRequestForm({ service, catalog, borrowings, mine, onBack, onSubmit, onDone }: { service: string; catalog: Service[]; borrowings: Borrowing[]; mine: Borrowing[]; onBack: () => void; onSubmit: (purpose: string, file: File, dateStr: string) => Promise<{ id?: string; error?: string }>; onDone: (id: string) => void }) {
   const [file, setFile] = useState<File | null>(null);
   const [error, setError] = useState("");
   const [submitError, setSubmitError] = useState("");
@@ -411,10 +443,10 @@ function StudentRequestForm({ service, catalog, borrowings, mine, onBack, onSubm
     if (!file) return;
     setSending(true);
     setSubmitError("");
-    const id = await onSubmit(purpose, file, borrowDate);
+    const res = await onSubmit(purpose, file, borrowDate);
     setSending(false);
-    if (id) onDone(id);
-    else setSubmitError("Pengajuan gagal dikirim. Periksa koneksi lalu coba lagi.");
+    if (res.id) onDone(res.id);
+    else setSubmitError(res.error || "Pengajuan gagal dikirim. Periksa koneksi lalu coba lagi.");
   };
 
   const picked = parseISO(borrowDate);
@@ -449,12 +481,7 @@ function StudentRequestForm({ service, catalog, borrowings, mine, onBack, onSubm
   </>;
 }
 
-function openPdf(id: string, files: Record<string, string>) {
-  if (files[id]) window.open(files[id], "_blank");
-  else window.open(`data:text/plain;charset=utf-8,Surat%20Permohonan%20Peminjaman%20${encodeURIComponent(id)}%20(file%20hanya%20tersedia%20pada%20sesi%20pengunggahan)`, "_blank");
-}
-
-function StudentTracking({ b, svc, serial, files, onBack }: { b: Borrowing; svc: Service; serial: string; files: Record<string, string>; onBack: () => void }) {
+function StudentTracking({ b, svc, serial, onOpenPdf, onBack }: { b: Borrowing; svc: Service; serial: string; onOpenPdf: (id: string) => void; onBack: () => void }) {
   const meta = statusMeta(b.status);
   const approved = ["Disetujui", "Dipinjam", "Dikembalikan", "In Maintenance"].includes(b.status);
   const borrowed = ["Dipinjam", "Dikembalikan", "In Maintenance"].includes(b.status);
@@ -478,7 +505,7 @@ function StudentTracking({ b, svc, serial, files, onBack }: { b: Borrowing; svc:
     <section className={`status-banner ${meta.tone === "green" || meta.tone === "blue" ? "status-banner--live" : ""}`}><div className="status-banner__icon"><Icon name={meta.tone === "yellow" ? "clock" : "check"} size={28} /></div><div><Badge tone={meta.tone}>{meta.label.toUpperCase()}</Badge><h2>{banner[0]}</h2><p>{banner[1]}</p></div><Button variant="secondary" icon="mail" onClick={() => { window.location.href = `mailto:perkap@unika.ac.id?subject=${encodeURIComponent(b.id)}`; }}>Hubungi Perkap</Button></section>
     <section className="panel progress-panel"><div className="panel__title"><div><h2>Status peminjaman</h2><p>Diajukan {b.submittedAt ?? "-"}</p></div></div><div className="steps">{steps.map((step: any, index) => <div className={`step ${step.done ? "done" : ""} ${step.active ? "active" : ""}`} key={step.name}><div className="step__line" /><div className="step__dot">{step.done ? <Icon name="check" size={16} /> : index + 1}</div><strong>{step.name}</strong><span>{step.date}</span></div>)}</div></section>
     <div className="detail-grid"><section className="panel"><div className="panel__title"><div><h2>Detail alat fisik</h2><p>Unit yang dialokasikan untuk Anda</p></div><Icon name="box" /></div><dl className="detail-list"><div><dt>Nama alat</dt><dd>{svc.title}</dd></div><div><dt>Serial</dt><dd><code>{serial}</code></dd></div><div><dt>Tanggal pinjam</dt><dd>{fmtDate(parseISO(b.borrowDate))}</dd></div><div><dt>Tanggal kembali</dt><dd>{fmtDate(due)}</dd></div><div><dt>Keperluan</dt><dd>{b.purpose || "-"}</dd></div><div><dt>Lokasi ambil</dt><dd>Gudang Perkap</dd></div></dl></section>
-    <section className="panel"><div className="panel__title"><div><h2>Surat permohonan</h2><p>Dokumen PDF pengajuan</p></div><Badge tone="green">Terkirim</Badge></div><div className="file-item"><div className="file-icon"><Icon name="document" /></div><div><strong>{b.file || "Surat Permohonan.pdf"}</strong><span>PDF</span></div></div><div className="document-actions"><Button variant="secondary" icon="document" onClick={() => openPdf(b.id, files)}>Lihat dokumen</Button><Button icon="download" onClick={() => downloadText(`${b.id}.txt`, `Bukti peminjaman ${b.id} · ${svc.title} · Serial ${serial} · Status ${meta.label}`)}>Unduh bukti</Button></div></section></div>
+    <section className="panel"><div className="panel__title"><div><h2>Surat permohonan</h2><p>Dokumen PDF pengajuan</p></div><Badge tone="green">Terkirim</Badge></div><div className="file-item"><div className="file-icon"><Icon name="document" /></div><div><strong>{b.file || "Surat Permohonan.pdf"}</strong><span>PDF</span></div></div><div className="document-actions"><Button variant="secondary" icon="document" onClick={() => onOpenPdf(b.id)}>Lihat dokumen</Button><Button icon="download" onClick={() => downloadText(`${b.id}.txt`, `Bukti peminjaman ${b.id} · ${svc.title} · Serial ${serial} · Status ${meta.label}`)}>Unduh bukti</Button></div></section></div>
     <section className="qr-ticket"><div className="qr-ticket__copy"><Badge tone="yellow">TIKET DIGITAL</Badge><h2>QR Peminjaman #{b.id}</h2><p>Tunjukkan kode ini kepada Petugas Perkap saat pengambilan dan pengembalian unit. QR terhubung ke serial <code>{serial}</code>.</p><div className="qr-ticket__meta"><span><Icon name="users" size={16} /> {b.email}</span><span><Icon name="box" size={16} /> {svc.title}</span><span><Icon name="calendar" size={16} /> {fmtDate(parseISO(b.borrowDate))}</span></div><Button variant="secondary" icon="download" onClick={() => downloadText(`QR-${b.id}.txt`, `QR TICKET\n${b.id}\nSerial: ${serial}\nPeminjam: ${b.email}`)}>Unduh Tiket QR</Button></div><div className="qr-ticket__visual"><QRCode label={b.id} /><strong>{b.id}</strong><span>Valid untuk 1 transaksi</span></div></section>
   </>;
 }
@@ -508,7 +535,7 @@ function StudentNotifications({ mine }: { mine: Borrowing[] }) {
 }
 
 /* ============================== STAFF ============================== */
-function StaffValidation({ borrowings, files, onUpdateStatus }: { borrowings: Borrowing[]; files: Record<string, string>; onUpdateStatus: (id: string, status: string) => void }) {
+function StaffValidation({ borrowings, onOpenPdf, onUpdateStatus }: { borrowings: Borrowing[]; onOpenPdf: (id: string) => void; onUpdateStatus: (id: string, status: string) => void }) {
   const pending = borrowings.filter((b) => isPending(b.status));
   const latest = pending[pending.length - 1];
   const rows = [...borrowings].sort((a, b) => Number(isPending(b.status)) - Number(isPending(a.status)));
@@ -517,7 +544,7 @@ function StaffValidation({ borrowings, files, onUpdateStatus }: { borrowings: Bo
     {latest && <section className="live-feed"><div className="live-feed__pulse" /><div><Badge tone="green">LIVE FEED</Badge><h3>Pengajuan baru dari Portal Mahasiswa</h3><p><b>{latest.email}</b> mengajukan <b>{latest.service}</b> · {latest.submittedAt ?? "baru saja"}.</p></div><Icon name="arrow" /></section>}
     <div className="metrics"><Metric label="Pengajuan masuk" value={String(borrowings.length)} detail="Semua data database" icon="document" tone="purple" /><Metric label="Pending review" value={String(pending.length)} detail="Perlu keputusan" icon="clock" tone="gold" /><Metric label="Disetujui" value={String(borrowings.filter((b) => b.status === "Disetujui").length)} detail="Siap alokasi unit" icon="check" tone="green" /></div>
     <section className="panel table-panel incoming-only"><div className="panel__title"><div><h2>New Incoming Requests / Pending Validation</h2><p>Validasi pengajuan dan dokumen PDF.</p></div><Badge tone="purple">{pending.length} pending</Badge></div><div className="table-wrap"><table><thead><tr><th>Peminjam</th><th>Alat</th><th>Tanggal</th><th>Dokumen PDF</th><th>Status</th><th>Aksi</th></tr></thead><tbody>
-      {rows.map((b) => { const m = statusMeta(b.status); const decidable = isPending(b.status); return <tr key={b.id} className={decidable ? "live-row" : ""}><td><div className="person"><span className="avatar avatar--small">{initialsOf(b.email)}</span><div><strong>{b.email}</strong><small>{b.id}</small></div></div></td><td><strong>{b.service}</strong>{b.purpose && <small className="block">{b.purpose}</small>}</td><td>{fmtDate(parseISO(b.borrowDate))}</td><td><Button variant="secondary" icon="document" onClick={() => openPdf(b.id, files)}>Surat_Permohonan.pdf</Button></td><td><Badge tone={m.tone}>{m.label}</Badge></td><td>{decidable ? <div className="row-actions"><Button variant="secondary" icon="check" onClick={() => onUpdateStatus(b.id, "Disetujui")}>Setujui</Button><Button variant="danger" icon="close" onClick={() => onUpdateStatus(b.id, "Ditolak")}>Tolak</Button></div> : <Badge tone="gray">Sudah diproses</Badge>}</td></tr>; })}
+      {rows.map((b) => { const m = statusMeta(b.status); const decidable = isPending(b.status); return <tr key={b.id} className={decidable ? "live-row" : ""}><td><div className="person"><span className="avatar avatar--small">{initialsOf(b.email)}</span><div><strong>{b.email}</strong><small>{b.id}</small></div></div></td><td><strong>{b.service}</strong>{b.purpose && <small className="block">{b.purpose}</small>}</td><td>{fmtDate(parseISO(b.borrowDate))}</td><td><Button variant="secondary" icon="document" onClick={() => onOpenPdf(b.id)}>{b.file || "Surat_Permohonan.pdf"}</Button></td><td><Badge tone={m.tone}>{m.label}</Badge></td><td>{decidable ? <div className="row-actions"><Button variant="secondary" icon="check" onClick={() => onUpdateStatus(b.id, "Disetujui")}>Setujui</Button><Button variant="danger" icon="close" onClick={() => onUpdateStatus(b.id, "Ditolak")}>Tolak</Button></div> : <Badge tone="gray">Sudah diproses</Badge>}</td></tr>; })}
     </tbody></table></div>{!rows.length && <div className="empty-state"><Icon name="check" size={30} /><h3>Belum ada pengajuan</h3><p>Pengajuan mahasiswa akan muncul di sini.</p></div>}</section>
   </>;
 }
@@ -653,47 +680,52 @@ function Reports({ borrowings, catalog, handovers, stockLevels }: { borrowings: 
 }
 
 /* ============================== ADMIN ============================== */
-type UserRole = "Mahasiswa" | "Petugas Perkap" | "Super Admin";
-type UserRow = { name: string; id: string; role: UserRole; unit: string; active: boolean };
-
-function AddUserModal({ onClose, onAdd }: { onClose: () => void; onAdd: (user: UserRow) => void }) {
+function AddUserModal({ onClose, onAdd }: { onClose: () => void; onAdd: (user: { email: string; name: string; unit: string; role: Role }) => Promise<{ ok: boolean; error?: string }> }) {
   const [name, setName] = useState("");
-  const [identity, setIdentity] = useState("");
+  const [emailInput, setEmailInput] = useState("");
   const [unit, setUnit] = useState("");
-  const [role, setRole] = useState<UserRole>("Mahasiswa");
-  const roleOptions: { value: UserRole; description: string; tone: "gray" | "purple" | "red" }[] = [
-    { value: "Mahasiswa", description: "Mengajukan dan memantau peminjaman alat.", tone: "gray" },
-    { value: "Petugas Perkap", description: "Memvalidasi, menyerahkan, dan menerima unit.", tone: "purple" },
-    { value: "Super Admin", description: "Mengelola pengguna, master alat, dan audit.", tone: "red" },
+  const [role, setRole] = useState<Role>("student");
+  const [saving, setSaving] = useState(false);
+  const [errMsg, setErrMsg] = useState("");
+  const roleOptions: { value: Role; label: string; description: string; tone: "gray" | "purple" | "red" }[] = [
+    { value: "student", label: "Mahasiswa", description: "Mengajukan dan memantau peminjaman alat.", tone: "gray" },
+    { value: "staff", label: "Petugas Perkap", description: "Memvalidasi, menyerahkan, dan menerima unit.", tone: "purple" },
+    { value: "admin", label: "Super Admin", description: "Mengelola pengguna, master alat, dan audit.", tone: "red" },
   ];
-  const submit = (event: FormEvent) => { event.preventDefault(); if (!name.trim() || !identity.trim() || !unit.trim()) return; onAdd({ name: name.trim(), id: identity.trim(), role, unit: unit.trim(), active: true }); };
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!name.trim() || !emailInput.trim() || !unit.trim()) return;
+    setSaving(true);
+    setErrMsg("");
+    const res = await onAdd({ email: emailInput.trim().toLowerCase(), name: name.trim(), role, unit: unit.trim() });
+    setSaving(false);
+    if (res.ok) onClose();
+    else setErrMsg(res.error || "Gagal menyimpan pengguna ke database.");
+  };
   return <div className="modal-backdrop" role="presentation"><form className="modal add-user-modal" role="dialog" aria-modal="true" aria-labelledby="add-user-title" onSubmit={submit}>
     <div className="modal__head"><div className="modal__icon"><Icon name="users" /></div><div><h2 id="add-user-title">Tambah pengguna baru</h2><p>Lengkapi identitas dan tentukan hak akses pengguna.</p></div><button type="button" className="icon-btn" onClick={onClose} aria-label="Tutup modal"><Icon name="close" /></button></div>
     <div className="modal__body">
-      <div className="form-grid"><Field label="Nama lengkap" placeholder="Contoh: Aditya Saputra" value={name} onChange={setName} /><Field label="NIM / NIP / Email" placeholder="Contoh: 22.G1.0087" value={identity} onChange={setIdentity} /></div>
+      <div className="form-grid"><Field label="Nama lengkap" placeholder="Contoh: Aditya Saputra" value={name} onChange={setName} /><Field label="Email Kampus" type="email" placeholder="nama@student.unika.ac.id / @unika.ac.id" value={emailInput} onChange={setEmailInput} /></div>
       <Field label="Fakultas / Unit kerja" placeholder="Contoh: Ilmu Komputer atau Perkap" value={unit} onChange={setUnit} />
-      <fieldset className="role-selector"><legend>Role dan hak akses</legend><p>Pilih satu role sesuai tanggung jawab pengguna.</p><div>{roleOptions.map((option) => <button type="button" key={option.value} className={role === option.value ? "active" : ""} onClick={() => setRole(option.value)} aria-pressed={role === option.value}><span className="role-selector__check">{role === option.value && <Icon name="check" size={15} />}</span><span><strong>{option.value}</strong><small>{option.description}</small></span><Badge tone={option.tone}>{option.value === "Mahasiswa" ? "Peminjam" : option.value === "Petugas Perkap" ? "Operasional" : "Akses penuh"}</Badge></button>)}</div></fieldset>
-      <div className="security-note"><Icon name="shield" size={18} /><div><strong>Daftar lokal</strong><span>Role login sebenarnya ditentukan oleh backend; daftar ini belum tersimpan ke database.</span></div></div>
+      <fieldset className="role-selector"><legend>Role dan hak akses</legend><p>Pilih satu role sesuai tanggung jawab pengguna.</p><div>{roleOptions.map((option) => <button type="button" key={option.value} className={role === option.value ? "active" : ""} onClick={() => setRole(option.value)} aria-pressed={role === option.value}><span className="role-selector__check">{role === option.value && <Icon name="check" size={15} />}</span><span><strong>{option.label}</strong><small>{option.description}</small></span><Badge tone={option.tone}>{option.value === "student" ? "Peminjam" : option.value === "staff" ? "Operasional" : "Akses penuh"}</Badge></button>)}</div></fieldset>
+      {errMsg && <p className="upload-error"><Icon name="close" size={15} /> {errMsg}</p>}
+      <div className="security-note"><Icon name="shield" size={18} /><div><strong>Tersinkron ke PostgreSQL</strong><span>Pengguna baru langsung disimpan ke database dan aktif saat login Google kampus.</span></div></div>
     </div>
-    <div className="modal__foot"><Button variant="secondary" onClick={onClose}>Batalkan</Button><Button type="submit" icon="plus" disabled={!name.trim() || !identity.trim() || !unit.trim()}>Tambah Pengguna</Button></div>
+    <div className="modal__foot"><Button variant="secondary" onClick={onClose} disabled={saving}>Batalkan</Button><Button type="submit" icon="plus" disabled={saving || !name.trim() || !emailInput.trim() || !unit.trim()}>{saving ? "Menyimpan..." : "Tambah Pengguna"}</Button></div>
   </form></div>;
 }
 
 function AdminConsole({ section, ctx, userEmail }: { section: string; ctx: Ctx; userEmail: string }) {
-  const { catalog, stockLevels, maintenance, borrowings, serialMap, audit } = ctx;
-  const [users, setUsers] = useState<UserRow[]>(() => [
-    { name: userEmail.split("@")[0], id: userEmail, role: "Super Admin", unit: "Perkap", active: true },
-    ...Array.from(new Set(borrowings.map((b) => b.email))).filter((e) => e && e !== userEmail).map((e) => ({ name: e.split("@")[0], id: e, role: "Mahasiswa" as UserRole, unit: "-", active: true })),
-  ]);
+  const { catalog, stockLevels, maintenance, borrowings, serialMap, audit, users } = ctx;
   const [query, setQuery] = useState("");
   const [showAddUser, setShowAddUser] = useState(false);
 
-  if (section === "services") return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Master alat Perkap</h2><p>Konfigurasi total_stock, available_stock, dan ItemStock fisik.</p></div><Button variant="secondary" icon="download" onClick={() => downloadText("master-alat.csv", "alat,total_stock,available_stock\n" + catalog.map((item) => `${item.title},${item.total},${stockLevels[item.title] ?? item.available}`).join("\n"))}>Ekspor stok</Button></div><div className="config-grid">{catalog.map((item) => { const available = stockLevels[item.title] ?? item.available; const statuses = unitStatuses(item, available, maintenance, borrowings, serialMap); return <article className="panel config-card" key={item.title}><div className={`service-icon service-icon--${item.tone}`}><Icon name={item.icon} /></div><div className="config-card__heading"><div><span>{item.category}</span><h3>{item.title}</h3></div><label className="switch" title="Aktifkan alat"><input type="checkbox" defaultChecked /><span /></label></div><div className="stock-config"><div><label>total_stock</label><span><button onClick={() => ctx.editTotal(item.title, -1)}>−</button><strong>{item.total}</strong><button onClick={() => ctx.editTotal(item.title, 1)}>+</button></span></div><div><label>available_stock</label><span><button onClick={() => ctx.adjustStock(item.title, -1)}>−</button><strong>{available}</strong><button onClick={() => ctx.adjustStock(item.title, 1)}>+</button></span></div></div><div className="serial-preview"><div><strong>ItemStock · Nomor seri fisik</strong><Badge tone="gray">{item.serials.length} unit tercatat</Badge></div><p>{item.serials.map((serial) => { const st = statuses[serial] ?? "Tersedia"; return <span className="serial-health" key={serial}><code>{serial}</code><Badge tone={st === "Tersedia" ? "green" : st === "Perawatan" ? "red" : "yellow"}>{st}</Badge></span>; })}</p><Button variant="ghost" icon="plus" onClick={() => { const serial = window.prompt("Nomor seri unit baru"); if (serial?.trim()) ctx.addSerial(item.title, serial.trim()); }}>Tambah ItemStock</Button></div></article>; })}</div></>;
+  if (section === "services") return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Master alat Perkap</h2><p>Konfigurasi total_stock, available_stock, dan ItemStock fisik.</p></div><Button variant="secondary" icon="download" onClick={() => downloadText("master-alat.csv", "alat,total_stock,available_stock\n" + catalog.map((item) => `${item.title},${item.total},${stockLevels[item.title] ?? item.available}`).join("\n"))}>Ekspor stok</Button></div><div className="config-grid">{catalog.map((item) => { const available = stockLevels[item.title] ?? item.available; const statuses = unitStatuses(item, available, maintenance, borrowings, serialMap); return <article className="panel config-card" key={item.title}><div className={`service-icon service-icon--${item.tone}`}><Icon name={item.icon} /></div><div className="config-card__heading"><div><span>{item.category}</span><h3>{item.title}</h3></div><label className="switch" title="Aktifkan alat"><input type="checkbox" defaultChecked /><span /></label></div><div className="stock-config"><div><label>total_stock</label><span><button onClick={() => ctx.editTotal(item.title, -1)}>−</button><strong>{item.total}</strong><button onClick={() => ctx.editTotal(item.title, 1)}>+</button></span></div><div><label>available_stock</label><span><button onClick={() => ctx.adjustStock(item.title, -1)}>−</button><strong>{available}</strong><button onClick={() => ctx.adjustStock(item.title, 1)}>+</button></span></div></div><div className="serial-preview"><div><strong>ItemStock · Nomor seri fisik</strong><Badge tone="gray">{item.serials.length} unit tercatat</Badge></div><p>{item.serials.map((serial) => { const st = statuses[serial] ?? "Tersedia"; return <span className="serial-health" key={serial}><code>{serial}</code><Badge tone={st === "Tersedia" ? "green" : st === "Perawatan" ? "red" : "yellow"}>{st}</Badge></span>; })}</p><Button variant="ghost" icon="plus" onClick={() => { const serial = window.prompt("Nomor seri unit baru (contoh: EPS-006)"); if (serial?.trim()) ctx.addSerial(item.title, serial.trim()); }}>Tambah ItemStock</Button></div></article>; })}</div></>;
 
-  if (section === "audit") return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Log Aktivitas & Audit Trail</h2><p>Pembaruan inventaris, validasi, handover, dan email dengan timestamp.</p></div><Button variant="secondary" icon="download" onClick={() => downloadText("audit-perkap.csv", "timestamp,aktor,aktivitas,modul,target\n" + audit.map((a) => `${a.time},${a.actor},${a.activity},${a.module},${a.target}`).join("\n"))}>Ekspor log</Button></div><section className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Timestamp</th><th>Aktor</th><th>Aktivitas</th><th>Modul</th><th>Target</th><th>Status</th></tr></thead><tbody>{audit.map((row, i) => <tr key={i}><td><b>{row.time}</b></td><td>{row.actor}</td><td>{row.activity}</td><td><Badge tone={row.module === "Email Scheduler" ? "purple" : "gray"}>{row.module}</Badge></td><td><code>{row.target}</code></td><td><Badge tone="green">Berhasil</Badge></td></tr>)}</tbody></table></div>{!audit.length && <div className="empty-state"><Icon name="history" size={30} /><h3>Belum ada aktivitas</h3></div>}</section></>;
+  if (section === "audit") return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Log Aktivitas & Audit Trail</h2><p>Pembaruan inventaris, validasi, handover, dan email dengan timestamp dari PostgreSQL.</p></div><Button variant="secondary" icon="download" onClick={() => downloadText("audit-perkap.csv", "timestamp,aktor,aktivitas,modul,target\n" + audit.map((a) => `${a.time},${a.actor},${a.activity},${a.module},${a.target}`).join("\n"))}>Ekspor log</Button></div><section className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Timestamp</th><th>Aktor</th><th>Aktivitas</th><th>Modul</th><th>Target</th><th>Status</th></tr></thead><tbody>{audit.map((row, i) => <tr key={i}><td><b>{row.time}</b></td><td>{row.actor}</td><td>{row.activity}</td><td><Badge tone={row.module === "Email Scheduler" ? "purple" : "gray"}>{row.module}</Badge></td><td><code>{row.target}</code></td><td><Badge tone="green">Berhasil</Badge></td></tr>)}</tbody></table></div>{!audit.length && <div className="empty-state"><Icon name="history" size={30} /><h3>Belum ada aktivitas</h3></div>}</section></>;
 
-  const visibleUsers = users.filter((user) => user.name.toLowerCase().includes(query.toLowerCase()) || user.id.toLowerCase().includes(query.toLowerCase()));
-  return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Kelola user</h2><p>Kelola akses peminjam, petugas gudang, dan administrator.</p></div><Button icon="plus" onClick={() => setShowAddUser(true)}>Tambah pengguna</Button></div><section className="panel table-panel"><div className="table-toolbar"><label className="search"><Icon name="search" size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Cari nama atau ID..." /></label></div><div className="table-wrap"><table><thead><tr><th>Pengguna</th><th>ID</th><th>Peran</th><th>Fakultas / Unit</th><th>Status</th><th>Tindakan</th></tr></thead><tbody>{visibleUsers.map((user) => <tr key={user.id}><td><div className="person"><span className="avatar avatar--small">{user.name.slice(0, 2).toUpperCase()}</span><strong>{user.name}</strong></div></td><td>{user.id}</td><td><Badge tone={user.role === "Super Admin" ? "red" : user.role === "Petugas Perkap" ? "purple" : "gray"}>{user.role}</Badge></td><td>{user.unit}</td><td><Badge tone={user.active ? "green" : "gray"}>{user.active ? "Aktif" : "Nonaktif"}</Badge></td><td><div className="row-actions"><Button variant="secondary" disabled={user.id === userEmail} onClick={() => setUsers((c) => c.map((e) => e.id === user.id ? { ...e, active: !e.active } : e))}>{user.active ? "Nonaktifkan" : "Aktifkan"}</Button><Button variant="danger" disabled={user.id === userEmail} onClick={() => setUsers((c) => c.filter((e) => e.id !== user.id))}>Hapus</Button></div></td></tr>)}</tbody></table></div></section>{showAddUser && <AddUserModal onClose={() => setShowAddUser(false)} onAdd={(user) => { setUsers((c) => [...c, user]); ctx.log(userEmail, `Menambah pengguna ${user.id} (${user.role})`, "User Management", user.id); setShowAddUser(false); }} />}</>;
+  const visibleUsers = users.filter((user) => user.name.toLowerCase().includes(query.toLowerCase()) || user.email.toLowerCase().includes(query.toLowerCase()));
+  return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Kelola user</h2><p>Kelola akses peminjam, petugas gudang, dan administrator (tersinkron database).</p></div><Button icon="plus" onClick={() => setShowAddUser(true)}>Tambah pengguna</Button></div><section className="panel table-panel"><div className="table-toolbar"><label className="search"><Icon name="search" size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Cari nama atau email..." /></label></div><div className="table-wrap"><table><thead><tr><th>Pengguna</th><th>Email</th><th>Peran</th><th>Fakultas / Unit</th><th>Status</th><th>Tindakan</th></tr></thead><tbody>{visibleUsers.map((user) => <tr key={user.email}><td><div className="person"><span className="avatar avatar--small">{initialsOf(user.name || user.email)}</span><strong>{user.name}</strong></div></td><td>{user.email}</td><td><Badge tone={user.role === "admin" ? "red" : user.role === "staff" ? "purple" : "gray"}>{roleLabels[user.role]}</Badge></td><td>{user.unit}</td><td><Badge tone={user.active ? "green" : "gray"}>{user.active ? "Aktif" : "Nonaktif"}</Badge></td><td><div className="row-actions"><Button variant="secondary" disabled={user.email === userEmail} onClick={() => ctx.toggleUserActive(user.email, !user.active)}>{user.active ? "Nonaktifkan" : "Aktifkan"}</Button><Button variant="danger" disabled={user.email === userEmail} onClick={() => { if (window.confirm(`Hapus pengguna ${user.email}?`)) ctx.deleteUser(user.email); }}>Hapus</Button></div></td></tr>)}</tbody></table></div>{!visibleUsers.length && <div className="empty-state"><Icon name="users" size={30} /><h3>Belum ada data pengguna</h3></div>}</section>{showAddUser && <AddUserModal onClose={() => setShowAddUser(false)} onAdd={ctx.createUser} />}</>;
 }
 
 /* ============================== DASHBOARD ============================== */
@@ -718,13 +750,13 @@ function Dashboard({ realRole, userEmail, onLogout, ctx }: { realRole: Role; use
   const titles: Record<string, string> = { catalog: "Katalog Alat", request: "Ajukan Peminjaman", history: "Riwayat Peminjaman", tracking: `Status #${trackId}`, notifications: "Notifikasi", validation: "Validasi Peminjaman", loans: "Peminjaman Aktif & Overdue", scanner: "Scan QR / Handover", maintenance: "Maintenance / Perbaikan", inventory: "Stok Fisik & Seri", reports: "Laporan Perkap", users: "Kelola User", services: "Master Alat Perkap", audit: "Log Aktivitas & Audit Trail" };
   const navigate = (id: string) => { setActive(id); setMobileOpen(false); };
 
-  const { catalog, borrowings, stockLevels, maintenance, handovers, files, serialMap } = ctx;
+  const { catalog, borrowings, stockLevels, maintenance, handovers, serialMap } = ctx;
   const mine = borrowings.filter((b) => b.email === userEmail);
   const tracked = borrowings.find((b) => b.id === trackId);
   const trackedSvc = tracked ? catalog.find((s) => s.title === tracked.service) ?? catalog[0] : undefined;
 
   const studentContent = active === "request" ? <StudentRequestForm service={selectedService} catalog={catalog} borrowings={borrowings} mine={mine} onBack={() => setActive("catalog")} onSubmit={(purpose, file, date) => ctx.submit(selectedService, purpose, file, date)} onDone={(id) => { setTrackId(id); setShowSyncToast(true); setActive("tracking"); }} />
-    : active === "tracking" && tracked && trackedSvc ? <StudentTracking b={tracked} svc={trackedSvc} serial={serialMap[tracked.id] ?? trackedSvc.serials[0]} files={files} onBack={() => setActive("history")} />
+    : active === "tracking" && tracked && trackedSvc ? <StudentTracking b={tracked} svc={trackedSvc} serial={serialMap[tracked.id] ?? trackedSvc.serials[0]} onOpenPdf={ctx.openDocument} onBack={() => setActive("history")} />
     : active === "history" || active === "tracking" ? <StudentHistory mine={mine} catalog={catalog} serialMap={serialMap} onView={(id) => { setTrackId(id); setActive("tracking"); }} />
     : active === "notifications" ? <StudentNotifications mine={mine} />
     : <StudentCatalog services={catalog} stockLevels={stockLevels} onApply={(s) => { setSelectedService(s); setActive("request"); }} />;
@@ -734,7 +766,7 @@ function Dashboard({ realRole, userEmail, onLogout, ctx }: { realRole: Role; use
     : active === "maintenance" ? <MaintenancePanel items={maintenance} onUpdate={ctx.updateMaintenance} onResolve={ctx.resolveMaintenance} />
     : active === "inventory" ? <InventoryStock catalog={catalog} stockLevels={stockLevels} maintenance={maintenance} borrowings={borrowings} serialMap={serialMap} />
     : active === "reports" ? <Reports borrowings={borrowings} catalog={catalog} handovers={handovers} stockLevels={stockLevels} />
-    : <StaffValidation borrowings={borrowings} files={files} onUpdateStatus={ctx.setStatus} />;
+    : <StaffValidation borrowings={borrowings} onOpenPdf={ctx.openDocument} onUpdateStatus={ctx.setStatus} />;
 
   const pendingCount = borrowings.filter((b) => isPending(b.status)).length;
   return (
@@ -766,15 +798,17 @@ export default function App() {
   });
   const [rawServices, setRawServices] = useState<any[]>([]);
   const [borrowings, setBorrowings] = useState<Borrowing[]>([]);
-  const [adjust, setAdjust] = useState<Record<string, number>>({});
-  const [edits, setEdits] = useState<Record<string, { totalDelta: number; extra: string[] }>>({});
   const [maintenance, setMaintenance] = useState<MaintenanceItem[]>([]);
   const [handovers, setHandovers] = useState<HandoverEntry[]>([]);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
+  const [users, setUsers] = useState<UserRecord[]>([]);
   const [files, setFiles] = useState<Record<string, string>>({});
   const [assign, setAssign] = useState<Record<string, string>>({});
 
-  const email = session?.email ?? "";
+  const authHeaders = (json = false): Record<string, string> => ({
+    ...(json ? { "Content-Type": "application/json" } : {}),
+    Authorization: `Bearer ${session?.token ?? ""}`,
+  });
 
   const log = (actor: string, activity: string, module: string, target: string) => setAudit((c) => [{ time: nowLabel(), actor, activity, module, target }, ...c]);
 
@@ -782,38 +816,54 @@ export default function App() {
     const next = { role, email: mail, token };
     try { sessionStorage.setItem("perkap_session", JSON.stringify(next)); } catch { /* abaikan */ }
     setSession(next);
-    setAudit((c) => [{ time: nowLabel(), actor: mail, activity: `Login (${roleLabels[role]})`, module: "Auth", target: mail }, ...c]);
   };
   const handleLogout = () => {
     try { sessionStorage.removeItem("perkap_session"); } catch { /* abaikan */ }
     Object.values(files).forEach((u) => URL.revokeObjectURL(u));
-    setSession(null); setBorrowings([]); setRawServices([]); setAdjust({}); setEdits({}); setMaintenance([]); setHandovers([]); setFiles({}); setAssign({});
+    setSession(null); setBorrowings([]); setRawServices([]); setMaintenance([]); setHandovers([]); setAudit([]); setUsers([]); setFiles({}); setAssign({});
+  };
+
+  const refreshData = async (activeSession = session) => {
+    if (!activeSession) return;
+    const headers = { Authorization: `Bearer ${activeSession.token}` };
+    const fetchJson = async (path: string) => {
+      const res = await fetch(`${API}${path}`, { headers });
+      if (res.status === 401) { handleLogout(); return null; }
+      if (!res.ok) return null;
+      return res.json().catch(() => null);
+    };
+    const [svcData, brwData] = await Promise.all([fetchJson("/services"), fetchJson("/borrowings")]);
+    if (Array.isArray(svcData)) setRawServices(svcData);
+    if (Array.isArray(brwData)) setBorrowings(brwData.map(normalizeBorrowing));
+    if (activeSession.role === "staff" || activeSession.role === "admin") {
+      const [mntData, hndData] = await Promise.all([fetchJson("/maintenance"), fetchJson("/handovers")]);
+      if (Array.isArray(mntData)) setMaintenance(mntData);
+      if (Array.isArray(hndData)) setHandovers(hndData);
+    }
+    if (activeSession.role === "admin") {
+      const [usrData, audData] = await Promise.all([fetchJson("/users"), fetchJson("/audit")]);
+      if (Array.isArray(usrData)) setUsers(usrData.map(normalizeUser));
+      if (Array.isArray(audData)) setAudit(audData);
+    }
   };
 
   useEffect(() => {
     if (!session) return;
-    const headers = { Authorization: `Bearer ${session.token}` };
-    fetch(`${API}/services`, { headers }).then((r) => r.json()).then((d) => { if (Array.isArray(d)) setRawServices(d); }).catch(() => {});
-    fetch(`${API}/borrowings`, { headers }).then((r) => r.json()).then((d) => { if (Array.isArray(d)) setBorrowings(d.map(normalizeBorrowing)); }).catch(() => {});
+    void refreshData(session);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);
 
-  const catalog = useMemo<Service[]>(() => {
-    const base = rawServices.length ? rawServices.map(normalizeService) : staticServices;
-    return base.map((s) => {
-      const e = edits[s.title];
-      if (!e) return s;
-      const total = Math.max(1, s.total + e.totalDelta);
-      return { ...s, total, serials: [...s.serials, ...e.extra] };
-    });
-  }, [rawServices, edits]);
+  const catalog = useMemo<Service[]>(() => (rawServices.length ? rawServices.map(normalizeService) : staticServices), [rawServices]);
+  const stockLevels = useMemo(() => Object.fromEntries(catalog.map((s) => [s.title, s.available])), [catalog]);
 
-  const stockLevels = useMemo(() => Object.fromEntries(catalog.map((s) => [s.title, clamp(s.available + (adjust[s.title] ?? 0), 0, s.total)])), [catalog, adjust]);
-
-  // alokasi serial fisik permanen per peminjaman (tidak bergeser saat peminjaman lain selesai)
+  // alokasi serial fisik: prioritaskan serial dari database PostgreSQL, fallback lokal bila belum ada
   useEffect(() => {
     setAssign((prev) => {
       const next = { ...prev };
       let changed = false;
+      borrowings.forEach((b) => {
+        if (b.serial && next[b.id] !== b.serial) { next[b.id] = b.serial; changed = true; }
+      });
       catalog.forEach((svc) => {
         const used = new Set<string>(maintenance.filter((m) => m.item === svc.title).map((m) => m.serial));
         const live = borrowings.filter((b) => b.service === svc.title && isOpen(b.status) && b.status !== "In Maintenance");
@@ -827,84 +877,193 @@ export default function App() {
     });
   }, [borrowings, catalog, maintenance]);
 
-  const adjustStock = (service: string, delta: number) => {
+  const adjustStock = async (service: string, delta: number) => {
     const svc = catalog.find((s) => s.title === service);
-    if (!svc) return;
-    setAdjust((c) => {
-      const cur = clamp(svc.available + (c[service] ?? 0), 0, svc.total);
-      const next = clamp(cur + delta, 0, svc.total);
-      return { ...c, [service]: next - svc.available };
-    });
-  };
-  const editTotal = (service: string, delta: number) => {
-    const svc = catalog.find((s) => s.title === service);
-    if (!svc) return;
-    const available = stockLevels[service] ?? svc.available;
-    if (svc.total + delta < Math.max(1, available)) return;
-    setEdits((c) => ({ ...c, [service]: { totalDelta: (c[service]?.totalDelta ?? 0) + delta, extra: c[service]?.extra ?? [] } }));
-    log(email, `total_stock ${service}: ${svc.total} → ${svc.total + delta}`, "Inventory DB", service);
-  };
-  const addSerial = (service: string, serial: string) => {
-    setEdits((c) => ({ ...c, [service]: { totalDelta: (c[service]?.totalDelta ?? 0) + 1, extra: [...(c[service]?.extra ?? []), serial] } }));
-    setAdjust((c) => ({ ...c, [service]: (c[service] ?? 0) + 1 }));
-    log(email, `ItemStock baru ditambahkan: ${serial}`, "Inventory DB", service);
+    if (!svc?.id) return;
+    const nextAvailable = clamp(svc.available + delta, 0, svc.total);
+    if (nextAvailable === svc.available) return;
+    try {
+      const res = await fetch(`${API}/services/${svc.id}`, { method: "PUT", headers: authHeaders(true), body: JSON.stringify({ available: nextAvailable }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { window.alert(data.message || "Gagal memperbarui stok tersedia."); return; }
+      await refreshData();
+    } catch { window.alert("Gagal terhubung ke server backend."); }
   };
 
-  const submit = async (service: string, purpose: string, file: File, borrowDate: string): Promise<string | null> => {
+  const editTotal = async (service: string, delta: number) => {
+    const svc = catalog.find((s) => s.title === service);
+    if (!svc?.id) return;
+    const nextTotal = svc.total + delta;
+    if (nextTotal < 1) return;
     try {
-      const res = await fetch(`${API}/borrow`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${session?.token ?? ""}` }, body: JSON.stringify({ email, service, purpose, borrowDate, file: file.name }) });
-      const data = await res.json();
-      if (!res.ok || !data.success) return null;
+      const res = await fetch(`${API}/services/${svc.id}`, { method: "PUT", headers: authHeaders(true), body: JSON.stringify({ total: nextTotal }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { window.alert(data.message || "Gagal memperbarui total stok."); return; }
+      await refreshData();
+    } catch { window.alert("Gagal terhubung ke server backend."); }
+  };
+
+  const addSerial = async (service: string, serial: string) => {
+    const svc = catalog.find((s) => s.title === service);
+    if (!svc?.id) return;
+    try {
+      const res = await fetch(`${API}/services/${svc.id}/serials`, { method: "POST", headers: authHeaders(true), body: JSON.stringify({ serial }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { window.alert(data.message || "Gagal menambah nomor seri."); return; }
+      await refreshData();
+    } catch { window.alert("Gagal terhubung ke server backend."); }
+  };
+
+  const submit = async (service: string, purpose: string, file: File, borrowDate: string): Promise<{ id?: string; error?: string }> => {
+    try {
+      const fileData = await fileToBase64(file);
+      const res = await fetch(`${API}/borrow`, {
+        method: "POST",
+        headers: authHeaders(true),
+        body: JSON.stringify({ service, purpose, borrowDate, file: file.name, fileData }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) return { error: data.message || "Pengajuan gagal dikirim." };
       const id = String(data.id);
-      setBorrowings((prev) => [...prev, { id, email, service, purpose, borrowDate, file: file.name, status: data.status ?? "Menunggu Verifikasi", submittedAt: data.submittedAt ?? nowLabel() }]);
       setFiles((prev) => ({ ...prev, [id]: URL.createObjectURL(file) }));
-      adjustStock(service, -1);
-      log(email, "Pengajuan peminjaman baru", "Borrowing", id);
-      return id;
-    } catch (_err) {
-      return null;
+      await refreshData();
+      return { id };
+    } catch {
+      return { error: "Gagal terhubung ke server backend." };
+    }
+  };
+
+  const openDocument = async (id: string) => {
+    if (files[id]) { window.open(files[id], "_blank"); return; }
+    const tab = window.open("", "_blank");
+    try {
+      const res = await fetch(`${API}/borrowings/${encodeURIComponent(id)}/file`, { headers: authHeaders() });
+      if (!res.ok) {
+        tab?.close();
+        const err = await res.json().catch(() => ({}));
+        window.alert(err.message || "Dokumen PDF tidak tersedia di database untuk pengajuan ini.");
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      setFiles((prev) => ({ ...prev, [id]: url }));
+      if (tab) tab.location.href = url;
+      else window.open(url, "_blank");
+    } catch {
+      tab?.close();
+      window.alert("Gagal mengunduh dokumen PDF dari server.");
     }
   };
 
   const setStatus = async (id: string, status: string) => {
-    const b = borrowings.find((x) => x.id === id);
-    if (!b) return;
-    if (isOpen(b.status) !== isOpen(status)) adjustStock(b.service, isOpen(status) ? -1 : 1);
-    setBorrowings((prev) => prev.map((x) => (x.id === id ? { ...x, status } : x)));
-    log(email, `Status ${b.status} → ${status}`, "Borrowing", id);
     try {
-      await fetch(`${API}/borrowings/${id}/status`, { method: "PUT", headers: { "Content-Type": "application/json", Authorization: `Bearer ${session?.token ?? ""}` }, body: JSON.stringify({ status }) });
-    } catch (_err) { /* ditampilkan lokal saja bila server tidak terjangkau */ }
+      const res = await fetch(`${API}/borrowings/${encodeURIComponent(id)}/status`, {
+        method: "PUT",
+        headers: authHeaders(true),
+        body: JSON.stringify({ status }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { window.alert(data.message || "Gagal memperbarui status peminjaman."); return; }
+      await refreshData();
+    } catch { window.alert("Gagal terhubung ke server backend."); }
   };
 
-  const addMaintenance = (item: MaintenanceItem) => {
-    setMaintenance((c) => (c.some((m) => m.serial === item.serial) ? c : [item, ...c]));
-    log(email, "ItemStock dikarantina: In Maintenance", "Incident Log", item.serial);
+  const addMaintenance = async (item: MaintenanceItem) => {
+    try {
+      const res = await fetch(`${API}/maintenance`, {
+        method: "POST",
+        headers: authHeaders(true),
+        body: JSON.stringify({ serial: item.serial, item: item.item, issue: item.issue, photo: item.photo, loanId: item.loanId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { window.alert(data.message || "Gagal mencatat maintenance."); return; }
+      await refreshData();
+    } catch { window.alert("Gagal terhubung ke server backend."); }
   };
-  const updateMaintenance = (serial: string, status: MaintenanceItem["status"]) => setMaintenance((c) => c.map((m) => (m.serial === serial ? { ...m, status } : m)));
-  const resolveMaintenance = (serial: string) => {
-    const item = maintenance.find((m) => m.serial === serial);
-    if (!item) return;
-    setMaintenance((c) => c.filter((m) => m.serial !== serial));
-    const loan = borrowings.find((b) => b.id === item.loanId && b.status === "In Maintenance");
-    if (loan) setStatus(loan.id, "Dikembalikan");
-    else adjustStock(item.item, 1);
-    log(email, "Perbaikan selesai, unit kembali tersedia", "Incident Log", serial);
+
+  const updateMaintenance = async (serial: string, status: MaintenanceItem["status"]) => {
+    try {
+      const res = await fetch(`${API}/maintenance/${encodeURIComponent(serial)}/status`, {
+        method: "PUT",
+        headers: authHeaders(true),
+        body: JSON.stringify({ status }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { window.alert(data.message || "Gagal memperbarui status maintenance."); return; }
+      await refreshData();
+    } catch { window.alert("Gagal terhubung ke server backend."); }
   };
-  const addHandover = (entry: HandoverEntry) => {
-    setHandovers((c) => [entry, ...c]);
-    log(email, `Handover: ${entry.activity}`, "Handover", entry.id);
+
+  const resolveMaintenance = async (serial: string) => {
+    try {
+      const res = await fetch(`${API}/maintenance/${encodeURIComponent(serial)}/resolve`, {
+        method: "POST",
+        headers: authHeaders(true),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { window.alert(data.message || "Gagal menyelesaikan maintenance."); return; }
+      await refreshData();
+    } catch { window.alert("Gagal terhubung ke server backend."); }
   };
+
+  const addHandover = async (entry: HandoverEntry) => {
+    try {
+      const res = await fetch(`${API}/handovers`, {
+        method: "POST",
+        headers: authHeaders(true),
+        body: JSON.stringify({ id: entry.id, unit: entry.unit, activity: entry.activity, condition: entry.condition, photo: entry.photo }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { window.alert(data.message || "Gagal mencatat handover."); return; }
+      await refreshData();
+    } catch { window.alert("Gagal terhubung ke server backend."); }
+  };
+
+  const createUser = async (user: { email: string; name: string; unit: string; role: Role }): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch(`${API}/users`, { method: "POST", headers: authHeaders(true), body: JSON.stringify(user) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) return { ok: false, error: data.message || "Gagal menambah pengguna." };
+      await refreshData();
+      return { ok: true };
+    } catch { return { ok: false, error: "Gagal terhubung ke server backend." }; }
+  };
+
+  const toggleUserActive = async (targetEmail: string, active: boolean) => {
+    try {
+      const res = await fetch(`${API}/users/${encodeURIComponent(targetEmail)}`, {
+        method: "PUT",
+        headers: authHeaders(true),
+        body: JSON.stringify({ active }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { window.alert(data.message || "Gagal mengubah status pengguna."); return; }
+      await refreshData();
+    } catch { window.alert("Gagal terhubung ke server backend."); }
+  };
+
+  const deleteUser = async (targetEmail: string) => {
+    try {
+      const res = await fetch(`${API}/users/${encodeURIComponent(targetEmail)}`, {
+        method: "DELETE",
+        headers: authHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { window.alert(data.message || "Gagal menghapus pengguna."); return; }
+      await refreshData();
+    } catch { window.alert("Gagal terhubung ke server backend."); }
+  };
+
   const sendFollowup = async (loanId: string, to: string, subject: string, message: string): Promise<{ ok: boolean; sent?: boolean; error?: string }> => {
     try {
       const res = await fetch(`${API}/borrowings/${encodeURIComponent(loanId)}/followup`, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${session?.token ?? ""}` },
+        headers: authHeaders(true),
         body: JSON.stringify({ to, subject, message }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) return { ok: false, error: data.message || "Gagal mengirim email follow-up." };
-      log(email, data.sent ? "Email follow-up overdue terkirim" : "Follow-up overdue dicatat (SMTP belum aktif)", "Email Scheduler", `${loanId} → ${to}`);
+      await refreshData();
       return { ok: true, sent: Boolean(data.sent) };
     } catch {
       return { ok: false, error: "Gagal terhubung ke server backend." };
@@ -912,7 +1071,7 @@ export default function App() {
   };
 
   const serialMap = assign;
-  const ctx: Ctx = { catalog, borrowings, stockLevels, maintenance, handovers, audit, files, serialMap, submit, setStatus, addMaintenance, updateMaintenance, resolveMaintenance, adjustStock, editTotal, addSerial, addHandover, sendFollowup, log };
+  const ctx: Ctx = { catalog, borrowings, stockLevels, maintenance, handovers, audit, users, files, serialMap, submit, setStatus, openDocument, addMaintenance, updateMaintenance, resolveMaintenance, adjustStock, editTotal, addSerial, addHandover, createUser, toggleUserActive, deleteUser, sendFollowup, log };
 
   return session ? <Dashboard realRole={session.role} userEmail={session.email} onLogout={handleLogout} ctx={ctx} /> : <Login onLogin={handleLogin} />;
 }
