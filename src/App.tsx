@@ -10,10 +10,11 @@ type IconName =
 
 type Service = { id?: number; title: string; category: string; icon: IconName; desc: string; total: number; available: number; time: string; tone: string; serials: string[] };
 type Borrowing = { id: string; email: string; service: string; borrowDate?: string; purpose?: string; file?: string; serial?: string; status: string; submittedAt?: string };
-type MaintenanceItem = { serial: string; item: string; issue: string; photo: string; reportedAt: string; status: "In Maintenance" | "Inspection"; loanId?: string };
-type HandoverEntry = { time: string; id: string; unit: string; activity: string; condition: string; photo: string };
+type MaintenanceItem = { serial: string; item: string; issue: string; photo: string; photoId?: string; reportedAt: string; status: "In Maintenance" | "Inspection"; loanId?: string };
+type HandoverEntry = { time: string; id: string; unit: string; activity: string; condition: string; photo: string; photoId?: string };
 type AuditEntry = { time: string; actor: string; activity: string; module: string; target: string };
 type UserRecord = { email: string; name: string; role: Role; unit: string; active: boolean };
+type ServicePayload = { title: string; category: string; desc: string; time: string; total?: number; prefix?: string; icon: IconName; tone: string };
 type PhysicalUnitStatus = "Tersedia" | "Direservasi" | "Dipinjam" | "Perawatan";
 type NavItem = { id: string; label: string; icon: IconName };
 
@@ -32,17 +33,24 @@ type Ctx = {
   submit: (service: string, purpose: string, file: File, borrowDate: string) => Promise<{ id?: string; error?: string }>;
   setStatus: (id: string, status: string) => Promise<void>;
   openDocument: (id: string) => Promise<void>;
+  uploadPhoto: (file: File) => Promise<{ ok: boolean; id?: string; filename?: string; error?: string }>;
+  loadPhotoUrl: (photoId: string) => Promise<string | null>;
   addMaintenance: (item: MaintenanceItem) => Promise<void>;
   updateMaintenance: (serial: string, status: MaintenanceItem["status"]) => Promise<void>;
   resolveMaintenance: (serial: string) => Promise<void>;
   adjustStock: (service: string, delta: number) => Promise<void>;
   editTotal: (service: string, delta: number) => Promise<void>;
   addSerial: (service: string, serial: string) => Promise<void>;
+  createService: (payload: ServicePayload) => Promise<{ ok: boolean; error?: string }>;
+  updateService: (id: number, payload: ServicePayload) => Promise<{ ok: boolean; error?: string }>;
+  deleteService: (id: number) => Promise<void>;
   addHandover: (entry: HandoverEntry) => Promise<void>;
   createUser: (user: { email: string; name: string; unit: string; role: Role }) => Promise<{ ok: boolean; error?: string }>;
+  changeUserRole: (targetEmail: string, role: Role) => Promise<void>;
   toggleUserActive: (targetEmail: string, active: boolean) => Promise<void>;
   deleteUser: (targetEmail: string) => Promise<void>;
   sendFollowup: (loanId: string, to: string, subject: string, message: string) => Promise<{ ok: boolean; sent?: boolean; error?: string }>;
+  testSmtp: (to?: string) => Promise<{ ok: boolean; to?: string; error?: string }>;
   log: (actor: string, activity: string, module: string, target: string) => void;
 };
 
@@ -111,21 +119,55 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
+function compressImageToDataUrl(file: File, maxDim = 1280, quality = 0.78): Promise<{ dataUrl: string; filename: string }> {
+  return new Promise((resolve, reject) => {
+    const srcUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx2d = canvas.getContext("2d");
+        if (!ctx2d) throw new Error("Canvas tidak tersedia.");
+        ctx2d.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL("image/jpeg", quality);
+        const base = file.name.replace(/\.[^.]+$/, "");
+        resolve({ dataUrl, filename: `${base}.jpg` });
+      } catch (err) {
+        reject(err);
+      } finally {
+        URL.revokeObjectURL(srcUrl);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(srcUrl);
+      reject(new Error("File gambar tidak dapat dibaca."));
+    };
+    img.src = srcUrl;
+  });
+}
+
 function normalizeService(raw: any): Service {
   const title = String(raw?.title ?? raw?.name ?? "Alat");
   const base = staticServices.find((s) => s.title === title);
   const total = num(raw?.total ?? raw?.total_stock, base?.total ?? 1);
   const serials: string[] = Array.isArray(raw?.serials) && raw.serials.length ? raw.serials : base?.serials ?? serialList(title.slice(0, 3).toUpperCase(), total);
+  const validIcons: IconName[] = ["box", "bell", "home", "calendar", "grid", "settings", "document", "shield", "users", "chart"];
+  const icon: IconName = validIcons.includes(raw?.icon) ? raw.icon : base?.icon ?? "box";
   return {
     id: raw?.id !== undefined && raw?.id !== null ? Number(raw.id) : undefined,
     title,
     category: raw?.category ?? base?.category ?? "Lainnya",
-    icon: base?.icon ?? "box",
+    icon,
     desc: raw?.desc ?? raw?.description ?? base?.desc ?? "Peralatan kampus.",
     total,
     available: clamp(num(raw?.available ?? raw?.available_stock, base?.available ?? total), 0, total),
     time: raw?.time ?? base?.time ?? "Maks. 3 hari",
-    tone: base?.tone ?? "lavender",
+    tone: raw?.tone ?? base?.tone ?? "lavender",
     serials,
   };
 }
@@ -613,36 +655,95 @@ function InventoryStock({ catalog, stockLevels, maintenance, borrowings, serialM
   return <><div className="section-head admin-head"><div><h2>Stok fisik & nomor seri</h2><p>Pantau kondisi setiap unit ItemStock secara individual.</p></div><Badge tone="green">Sinkron real-time</Badge></div><div className="inventory-layout"><section className="panel inventory-list">{catalog.map((item) => <button key={item.title} className={selected.title === item.title ? "active" : ""} onClick={() => setSelectedTitle(item.title)}><span className={`service-icon service-icon--${item.tone}`}><Icon name={item.icon} /></span><span><strong>{item.title}</strong><small>{stockLevels[item.title] ?? item.available} dari {item.total} tersedia</small></span><Icon name="chevron" size={17} /></button>)}</section><section className="panel"><div className="panel__title"><div><h2>{selected.title}</h2><p>Daftar unit fisik dan status operasional</p></div><Badge tone="purple">ItemStock</Badge></div><div className="serial-grid">{selected.serials.map((serial) => { const status = statuses[serial] ?? "Tersedia"; const tone = status === "Tersedia" ? "green" : status === "Perawatan" ? "red" : "yellow"; return <article key={serial}><div><code>{serial}</code><Badge tone={tone}>{status}</Badge></div><span>Kondisi: {status === "Tersedia" ? "Baik" : status === "Direservasi" ? "Dialokasikan untuk pengajuan" : status === "Dipinjam" ? "Dalam penggunaan" : "Pemeriksaan teknis"}</span><Button variant="secondary" onClick={() => setSelectedUnit({ serial, status })}>Lihat unit</Button></article>; })}</div></section></div>{selectedUnit && <UnitDetailModal item={selected} serial={selectedUnit.serial} status={selectedUnit.status} onClose={() => setSelectedUnit(null)} />}</>;
 }
 
-function QRScanner({ borrowings, catalog, serialMap, handovers, onStatus, onMaintenance, onHandover }: { borrowings: Borrowing[]; catalog: Service[]; serialMap: Record<string, string>; handovers: HandoverEntry[]; onStatus: (id: string, status: string) => void; onMaintenance: (item: MaintenanceItem) => void; onHandover: (entry: HandoverEntry) => void }) {
+function PhotoPreviewModal({ photoId, label, loadPhotoUrl, onClose }: { photoId: string; label: string; loadPhotoUrl: (id: string) => Promise<string | null>; onClose: () => void }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setErr("");
+    loadPhotoUrl(photoId).then((resolved) => {
+      if (!active) return;
+      if (resolved) setUrl(resolved);
+      else setErr("Foto bukti tidak ditemukan di server.");
+      setLoading(false);
+    });
+    return () => { active = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [photoId]);
+  return <div className="modal-backdrop" role="presentation" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}><section className="modal photo-modal" role="dialog" aria-modal="true" aria-labelledby="photo-preview-title">
+    <div className="modal__head"><div className="modal__icon"><Icon name="document" /></div><div><h2 id="photo-preview-title">Bukti Foto Kondisi Fisik</h2><p>{label || "Foto tersimpan di database PostgreSQL"}</p></div><button className="icon-btn" onClick={onClose} aria-label="Tutup foto"><Icon name="close" /></button></div>
+    <div className="modal__body">
+      {loading && <div className="empty-state"><Icon name="clock" size={28} /><h3>Memuat foto bukti...</h3></div>}
+      {!loading && err && <p className="upload-error"><Icon name="close" size={15} /> {err}</p>}
+      {!loading && url && <img className="photo-modal__img" src={url} alt={label || "Bukti foto kondisi fisik"} />}
+    </div>
+    <div className="modal__foot"><Button variant="secondary" onClick={onClose}>Tutup</Button>{url && <a className="btn btn--primary" href={url} download={label || `${photoId}.jpg`}><Icon name="download" size={17} /><span>Unduh Foto</span></a>}</div>
+  </section></div>;
+}
+
+function QRScanner({ borrowings, catalog, serialMap, handovers, onStatus, onMaintenance, onHandover, onUploadPhoto, onPreviewPhoto }: { borrowings: Borrowing[]; catalog: Service[]; serialMap: Record<string, string>; handovers: HandoverEntry[]; onStatus: (id: string, status: string) => Promise<void>; onMaintenance: (item: MaintenanceItem) => Promise<void>; onHandover: (entry: HandoverEntry) => Promise<void>; onUploadPhoto: (file: File) => Promise<{ ok: boolean; id?: string; filename?: string; error?: string }>; onPreviewPhoto: (photoId: string, label: string) => void }) {
   const eligible = borrowings.filter((b) => b.status === "Disetujui" || b.status === "Dipinjam");
   const [targetId, setTargetId] = useState("");
   const [scanned, setScanned] = useState(false);
-  const [done, setDone] = useState<null | { id: string; unit: string; serial: string; mode: "out" | "in"; maint: boolean; condition: string; photo: string }>(null);
+  const [done, setDone] = useState<null | { id: string; unit: string; serial: string; mode: "out" | "in"; maint: boolean; condition: string; photo: string; photoId?: string }>(null);
   const [condition, setCondition] = useState("Mulus, normal, kelengkapan lengkap");
+  const [photoFile, setPhotoFile] = useState<File | null>(null);
+  const [photoPreview, setPhotoPreview] = useState("");
   const [photoName, setPhotoName] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveErr, setSaveErr] = useState("");
   const [checks, setChecks] = useState([true, true, true]);
   const [needsMaintenance, setNeedsMaintenance] = useState(false);
   const target = eligible.find((b) => b.id === targetId) ?? eligible[0];
   const svc = target ? catalog.find((s) => s.title === target.service) : undefined;
   const serial = target ? serialMap[target.id] ?? svc?.serials[0] ?? "-" : "-";
   const mode: "out" | "in" = target?.status === "Dipinjam" ? "in" : "out";
-  const evidenceComplete = condition.trim() && photoName && checks.every(Boolean);
+  const evidenceComplete = Boolean(condition.trim() && photoFile && checks.every(Boolean));
 
-  const reset = () => { setScanned(false); setDone(null); setCondition("Mulus, normal, kelengkapan lengkap"); setPhotoName(""); setChecks([true, true, true]); setNeedsMaintenance(false); };
-  const confirm = () => {
-    if (!target) return;
+  const pickPhoto = (selected?: File) => {
+    if (photoPreview) URL.revokeObjectURL(photoPreview);
+    if (!selected) { setPhotoFile(null); setPhotoName(""); setPhotoPreview(""); return; }
+    setPhotoFile(selected);
+    setPhotoName(selected.name);
+    setPhotoPreview(URL.createObjectURL(selected));
+    setSaveErr("");
+  };
+
+  const reset = () => {
+    if (photoPreview) URL.revokeObjectURL(photoPreview);
+    setScanned(false); setDone(null); setCondition("Mulus, normal, kelengkapan lengkap");
+    setPhotoFile(null); setPhotoPreview(""); setPhotoName(""); setSaveErr("");
+    setChecks([true, true, true]); setNeedsMaintenance(false);
+  };
+
+  const confirm = async () => {
+    if (!target || !photoFile) return;
+    setSaving(true);
+    setSaveErr("");
+    const uploaded = await onUploadPhoto(photoFile);
+    if (!uploaded.ok || !uploaded.id) {
+      setSaving(false);
+      setSaveErr(uploaded.error || "Gagal mengunggah foto bukti kondisi.");
+      return;
+    }
     const maint = mode === "in" && needsMaintenance;
-    if (maint) onMaintenance({ serial, item: target.service, issue: condition, photo: photoName, reportedAt: nowLabel(), status: "In Maintenance", loanId: target.id });
-    onStatus(target.id, mode === "out" ? "Dipinjam" : maint ? "In Maintenance" : "Dikembalikan");
-    onHandover({ time: nowLabel(), id: target.id, unit: `${target.service} · ${serial}`, activity: mode === "out" ? "Dipinjam" : maint ? "In Maintenance" : "Dikembalikan", condition, photo: photoName });
-    setDone({ id: target.id, unit: target.service, serial, mode, maint, condition, photo: photoName });
+    const savedName = uploaded.filename || photoName;
+    if (maint) {
+      await onMaintenance({ serial, item: target.service, issue: condition, photo: savedName, photoId: uploaded.id, reportedAt: nowLabel(), status: "In Maintenance", loanId: target.id });
+    }
+    await onStatus(target.id, mode === "out" ? "Dipinjam" : maint ? "In Maintenance" : "Dikembalikan");
+    await onHandover({ time: nowLabel(), id: target.id, unit: `${target.service} · ${serial}`, activity: mode === "out" ? "Dipinjam" : maint ? "In Maintenance" : "Dikembalikan", condition, photo: savedName, photoId: uploaded.id });
+    setSaving(false);
+    setDone({ id: target.id, unit: target.service, serial, mode, maint, condition, photo: savedName, photoId: uploaded.id });
   };
   const status = done ? (done.maint ? "In Maintenance" : done.mode === "out" ? "Dipinjam" : "Dikembalikan") : scanned ? (mode === "out" ? "Menunggu konfirmasi keluar" : "Menunggu konfirmasi masuk") : "Siap dipindai";
   const confirming = scanned && !done;
   return <>
-    <div className="section-head admin-head"><div><h2>Scan QR & serah terima</h2><p>Catat foto, kelengkapan, dan kondisi sebelum check-out maupun check-in.</p></div><Badge tone={!scanned ? "yellow" : done?.maint ? "red" : done ? "green" : "purple"}>{status}</Badge></div>
+    <div className="section-head admin-head"><div><h2>Scan QR & serah terima</h2><p>Catat foto asli, kelengkapan, dan kondisi sebelum check-out maupun check-in.</p></div><Badge tone={!scanned ? "yellow" : done?.maint ? "red" : done ? "green" : "purple"}>{status}</Badge></div>
     <div className="scanner-layout"><section className="scanner-card"><div className="scanner-card__head"><span><Icon name="scan" /> Scan QR Tiket Peminjaman / Serial Barang</span><i /></div>
-      <div className={`scanner-viewfinder ${scanned ? "scanner-viewfinder--success" : ""}`}><div className="scanner-grid" /><span className="scan-corner scan-corner--tl" /><span className="scan-corner scan-corner--tr" /><span className="scan-corner scan-corner--bl" /><span className="scan-corner scan-corner--br" /><div className="scan-line" />{scanned && <div className="scan-success"><Icon name={confirming ? "scan" : done?.maint ? "settings" : "check"} size={34} /><strong>{confirming ? "QR berhasil dibaca" : status}</strong><span>{confirming ? "Lengkapi bukti kondisi sebelum konfirmasi" : done?.maint ? "Unit dikarantina dan tidak dapat dipinjam" : "Status dan stok fisik telah diperbarui"}</span></div>}</div>
+      <div className={`scanner-viewfinder ${scanned ? "scanner-viewfinder--success" : ""}`}><div className="scanner-grid" /><span className="scan-corner scan-corner--tl" /><span className="scan-corner scan-corner--tr" /><span className="scan-corner scan-corner--bl" /><span className="scan-corner scan-corner--br" /><div className="scan-line" />{scanned && <div className="scan-success"><Icon name={confirming ? "scan" : done?.maint ? "settings" : "check"} size={34} /><strong>{confirming ? "QR berhasil dibaca" : status}</strong><span>{confirming ? "Lengkapi bukti kondisi sebelum konfirmasi" : done?.maint ? "Unit dikarantina dan tidak dapat dipinjam" : "Status, foto bukti, dan stok fisik telah diperbarui"}</span></div>}</div>
       {!scanned && <label className="field" style={{ color: "#e8dcea" }}><span>Pilih tiket untuk dipindai</span><select className="select" value={target?.id ?? ""} onChange={(e) => setTargetId(e.target.value)} disabled={!eligible.length}>{eligible.map((b) => <option key={b.id} value={b.id}>{b.id} · {b.service} · {b.status === "Disetujui" ? "Check-out" : "Check-in"}</option>)}</select></label>}
       {!scanned && <Button icon="scan" disabled={!target} onClick={() => { setScanned(true); setDone(null); }}>{target ? `Simulasi Scan ${mode === "out" ? "Check-out" : "Check-in"}` : "Tidak ada tiket siap dipindai"}</Button>}
       {done && <Button icon="scan" onClick={reset}>Scan Transaksi Berikutnya</Button>}
@@ -652,20 +753,22 @@ function QRScanner({ borrowings, catalog, serialMap, handovers, onStatus, onMain
           <div className="scan-identity"><span className="avatar">{initialsOf(target?.email ?? "")}</span><div><strong>{done ? done.id : target?.email}</strong><small>{target?.email ?? ""}</small></div></div>
           <dl className="detail-list"><div><dt>ID Peminjaman</dt><dd>{done?.id ?? target?.id}</dd></div><div><dt>Alat / Serial</dt><dd>{done?.unit ?? target?.service} · <code>{done?.serial ?? serial}</code></dd></div><div><dt>Status terbaru</dt><dd><Badge tone={done?.maint ? "red" : confirming ? "yellow" : "green"}>{status}</Badge></dd></div></dl>
           <label className={`condition-box ${confirming ? "condition-box--active" : ""}`}><span><Icon name="document" size={17} /> Catatan Fisik Barang Saat {(done?.mode ?? mode) === "out" ? "Keluar" : "Masuk"}</span><textarea value={done ? done.condition : condition} onChange={(event) => setCondition(event.target.value)} disabled={!confirming} placeholder="Contoh: Mulus / Ada kerusakan" /></label>
-          {confirming && <><div className="condition-checklist"><strong>Checklist kelengkapan</strong>{["Unit utama", "Kabel & adaptor", "Tas / aksesori"].map((label, index) => <label key={label}><input type="checkbox" checked={checks[index]} onChange={() => setChecks((current) => current.map((value, i) => i === index ? !value : value))} /><span>{label}</span></label>)}</div><label className="condition-photo"><input type="file" accept="image/*" onChange={(event) => setPhotoName(event.target.files?.[0]?.name ?? "")} /><span><Icon name="upload" size={17} />{photoName || "Unggah foto kondisi fisik"}</span></label>
+          {confirming && <><div className="condition-checklist"><strong>Checklist kelengkapan</strong>{["Unit utama", "Kabel & adaptor", "Tas / aksesori"].map((label, index) => <label key={label}><input type="checkbox" checked={checks[index]} onChange={() => setChecks((current) => current.map((value, i) => i === index ? !value : value))} /><span>{label}</span></label>)}</div><label className="condition-photo"><input type="file" accept="image/*" capture="environment" onChange={(event) => pickPhoto(event.target.files?.[0])} /><span><Icon name="upload" size={17} />{photoName || "Ambil / unggah foto kondisi fisik"}</span></label>
+            {photoPreview && <div className="photo-thumb"><img src={photoPreview} alt="Pratinjau foto kondisi" /><div><strong>{photoName}</strong><small>Otomatis dikompres sebelum disimpan ke PostgreSQL</small></div></div>}
             {mode === "in" && <label className={`maintenance-toggle ${needsMaintenance ? "active" : ""}`}><input type="checkbox" checked={needsMaintenance} onChange={(event) => setNeedsMaintenance(event.target.checked)} /><span><Icon name="settings" /><div><strong>Tandai Perlu Perbaikan / Maintenance</strong><small>Unit dikarantina dan dikeluarkan dari available_stock.</small></div></span></label>}
-            <Button className="btn--wide" icon="check" disabled={!evidenceComplete} onClick={confirm}>Konfirmasi Handover ({mode === "out" ? "Check-out" : "Check-in"})</Button><Button className="btn--wide" variant="ghost" onClick={reset}>Batalkan scan</Button></>}
-          {done && <div className={`security-note ${done.maint ? "security-note--danger" : ""}`}><Icon name={done.maint ? "settings" : "check"} /><div><strong>{done.maint ? "Unit masuk karantina perbaikan" : "Transaksi tercatat"}</strong><span>Kondisi: {done.condition}. Bukti foto: {done.photo || "tersimpan"}.</span></div></div>}</>}
+            {saveErr && <p className="upload-error"><Icon name="close" size={15} /> {saveErr}</p>}
+            <Button className="btn--wide" icon="check" disabled={!evidenceComplete || saving} onClick={() => void confirm()}>{saving ? "Mengunggah foto & menyimpan..." : `Konfirmasi Handover (${mode === "out" ? "Check-out" : "Check-in"})`}</Button><Button className="btn--wide" variant="ghost" disabled={saving} onClick={reset}>Batalkan scan</Button></>}
+          {done && <div className={`security-note ${done.maint ? "security-note--danger" : ""}`}><Icon name={done.maint ? "settings" : "check"} /><div><strong>{done.maint ? "Unit masuk karantina perbaikan" : "Transaksi & foto tercatat"}</strong><span>Kondisi: {done.condition}. {done.photoId ? <button type="button" className="link-inline" onClick={() => onPreviewPhoto(done.photoId!, done.photo)}>Lihat foto bukti</button> : `Bukti foto: ${done.photo || "tersimpan"}.`}</span></div></div>}</>}
       </section></div>
-    <section className="panel table-panel"><div className="panel__title"><div><h2>Aktivitas handover terbaru</h2><p>Riwayat foto dan kondisi fisik dari pemindaian QR</p></div><Badge tone="green">Audit tercatat</Badge></div><div className="table-wrap"><table><thead><tr><th>Waktu</th><th>ID</th><th>Unit / Serial</th><th>Aktivitas</th><th>Catatan kondisi</th><th>Bukti</th></tr></thead><tbody>{handovers.map((h, i) => <tr key={i} className={i === 0 ? "live-row" : ""}><td>{h.time}</td><td><b>{h.id}</b></td><td>{h.unit}</td><td><Badge tone={h.activity === "In Maintenance" ? "red" : h.activity === "Dikembalikan" ? "green" : "yellow"}>{h.activity}</Badge></td><td>{h.condition}</td><td>{h.photo || "-"}</td></tr>)}</tbody></table></div>{!handovers.length && <div className="empty-state"><Icon name="scan" size={30} /><h3>Belum ada aktivitas handover</h3><p>Lakukan pemindaian untuk mencatat serah terima.</p></div>}</section>
+    <section className="panel table-panel"><div className="panel__title"><div><h2>Aktivitas handover terbaru</h2><p>Riwayat foto asli dan kondisi fisik dari pemindaian QR</p></div><Badge tone="green">Audit tercatat</Badge></div><div className="table-wrap"><table><thead><tr><th>Waktu</th><th>ID</th><th>Unit / Serial</th><th>Aktivitas</th><th>Catatan kondisi</th><th>Bukti</th></tr></thead><tbody>{handovers.map((h, i) => <tr key={i} className={i === 0 ? "live-row" : ""}><td>{h.time}</td><td><b>{h.id}</b></td><td>{h.unit}</td><td><Badge tone={h.activity === "In Maintenance" ? "red" : h.activity === "Dikembalikan" ? "green" : "yellow"}>{h.activity}</Badge></td><td>{h.condition}</td><td>{h.photoId ? <Button variant="secondary" icon="document" onClick={() => onPreviewPhoto(h.photoId!, h.photo || h.unit)}>Lihat foto</Button> : <span>{h.photo || "-"}</span>}</td></tr>)}</tbody></table></div>{!handovers.length && <div className="empty-state"><Icon name="scan" size={30} /><h3>Belum ada aktivitas handover</h3><p>Lakukan pemindaian untuk mencatat serah terima.</p></div>}</section>
   </>;
 }
 
-function MaintenancePanel({ items, onUpdate, onResolve }: { items: MaintenanceItem[]; onUpdate: (serial: string, status: MaintenanceItem["status"]) => void; onResolve: (serial: string) => void }) {
-  return <><div className="section-head admin-head"><div><h2>Item Maintenance / Perbaikan</h2><p>Unit rusak dikarantina dan tidak dihitung sebagai available_stock.</p></div><Badge tone="red">{items.length} unit dikarantina</Badge></div><div className="metrics"><Metric label="In Maintenance" value={String(items.filter((i) => i.status === "In Maintenance").length)} detail="Sedang diperbaiki" icon="settings" tone="gold" /><Metric label="Inspection" value={String(items.filter((i) => i.status === "Inspection").length)} detail="Menunggu pemeriksaan" icon="search" tone="purple" /></div><section className="panel table-panel maintenance-panel"><div className="panel__title"><div><h2>Karantina ItemStock</h2><p>Riwayat insiden, bukti foto, dan progres perbaikan per serial.</p></div></div><div className="table-wrap"><table><thead><tr><th>Item / Serial</th><th>Incident Note</th><th>Photo Evidence</th><th>Reported</th><th>Status</th><th>Action</th></tr></thead><tbody>{items.map((item) => <tr key={item.serial}><td><strong>{item.item}</strong><small className="block"><code>{item.serial}</code></small></td><td>{item.issue}</td><td><Button variant="secondary" icon="document" onClick={() => window.alert(`Bukti foto ${item.photo} dibuka.`)}>{item.photo || "foto"}</Button></td><td>{item.reportedAt}</td><td><Badge tone={item.status === "In Maintenance" ? "red" : "yellow"}>{item.status}</Badge></td><td><div className="row-actions">{item.status === "Inspection" ? <Button variant="warning" icon="settings" onClick={() => onUpdate(item.serial, "In Maintenance")}>Mulai perbaikan</Button> : <Button icon="check" onClick={() => onResolve(item.serial)}>Tandai selesai</Button>}</div></td></tr>)}</tbody></table></div>{!items.length && <div className="empty-state"><Icon name="check" size={32} /><h3>Tidak ada unit dalam perbaikan</h3><p>Semua ItemStock tersedia atau sedang dipinjam.</p></div>}</section></>;
+function MaintenancePanel({ items, onUpdate, onResolve, onPreviewPhoto }: { items: MaintenanceItem[]; onUpdate: (serial: string, status: MaintenanceItem["status"]) => void; onResolve: (serial: string) => void; onPreviewPhoto: (photoId: string, label: string) => void }) {
+  return <><div className="section-head admin-head"><div><h2>Item Maintenance / Perbaikan</h2><p>Unit rusak dikarantina dan tidak dihitung sebagai available_stock.</p></div><Badge tone="red">{items.length} unit dikarantina</Badge></div><div className="metrics"><Metric label="In Maintenance" value={String(items.filter((i) => i.status === "In Maintenance").length)} detail="Sedang diperbaiki" icon="settings" tone="gold" /><Metric label="Inspection" value={String(items.filter((i) => i.status === "Inspection").length)} detail="Menunggu pemeriksaan" icon="search" tone="purple" /></div><section className="panel table-panel maintenance-panel"><div className="panel__title"><div><h2>Karantina ItemStock</h2><p>Riwayat insiden, bukti foto asli, dan progres perbaikan per serial.</p></div></div><div className="table-wrap"><table><thead><tr><th>Item / Serial</th><th>Incident Note</th><th>Photo Evidence</th><th>Reported</th><th>Status</th><th>Action</th></tr></thead><tbody>{items.map((item) => <tr key={item.serial}><td><strong>{item.item}</strong><small className="block"><code>{item.serial}</code></small></td><td>{item.issue}</td><td>{item.photoId ? <Button variant="secondary" icon="document" onClick={() => onPreviewPhoto(item.photoId!, `${item.serial} · ${item.photo}`)}>Lihat foto</Button> : <Badge tone="gray">{item.photo || "Tanpa foto"}</Badge>}</td><td>{item.reportedAt}</td><td><Badge tone={item.status === "In Maintenance" ? "red" : "yellow"}>{item.status}</Badge></td><td><div className="row-actions">{item.status === "Inspection" ? <Button variant="warning" icon="settings" onClick={() => onUpdate(item.serial, "In Maintenance")}>Mulai perbaikan</Button> : <Button icon="check" onClick={() => onResolve(item.serial)}>Tandai selesai</Button>}</div></td></tr>)}</tbody></table></div>{!items.length && <div className="empty-state"><Icon name="check" size={32} /><h3>Tidak ada unit dalam perbaikan</h3><p>Semua ItemStock tersedia atau sedang dipinjam.</p></div>}</section></>;
 }
 
-function Reports({ borrowings, catalog, handovers, stockLevels }: { borrowings: Borrowing[]; catalog: Service[]; handovers: HandoverEntry[]; stockLevels: Record<string, number> }) {
+function Reports({ borrowings, catalog, handovers, stockLevels, onPreviewPhoto }: { borrowings: Borrowing[]; catalog: Service[]; handovers: HandoverEntry[]; stockLevels: Record<string, number>; onPreviewPhoto: (photoId: string, label: string) => void }) {
   const tracked = borrowings.filter((b) => b.status === "Dipinjam" || b.status === "Dikembalikan");
   const onTime = tracked.length ? Math.round((tracked.filter((b) => !isOverdue(b, catalog)).length / tracked.length) * 100) : 100;
   const totalUnits = catalog.reduce((a, s) => a + s.total, 0) || 1;
@@ -675,7 +778,7 @@ function Reports({ borrowings, catalog, handovers, stockLevels }: { borrowings: 
   return <>
     <div className="section-head admin-head"><div><h2>Laporan logistik Perkap</h2><p>Rekap peminjaman, serah terima fisik, dan ketepatan pengembalian.</p></div><Button icon="printer" onClick={() => window.print()}>Cetak Laporan Rekapitulasi PDF</Button></div>
     <div className="metrics"><Metric label="Total peminjaman" value={String(borrowings.length)} detail="Seluruh data" icon="box" tone="purple" /><Metric label="Kembali tepat waktu" value={`${onTime}%`} detail="Target 90%" icon="check" tone="green" /><Metric label="Utilisasi unit" value={`${util}%`} detail="Rata-rata inventaris" icon="chart" tone="gold" /></div>
-    <section className="panel table-panel"><div className="panel__title"><div><h2>Pelacakan serah terima unit fisik</h2><p>Aktivitas terbaru berdasarkan nomor seri ItemStock</p></div><Badge tone="green">Logistik langsung</Badge></div><div className="table-wrap"><table><thead><tr><th>ID</th><th>Unit / Serial</th><th>Aktivitas</th><th>Waktu</th><th>Bukti</th></tr></thead><tbody>{handovers.map((h, i) => <tr key={i}><td><b>{h.id}</b></td><td>{h.unit}</td><td><Badge tone={h.activity === "Dikembalikan" ? "green" : h.activity === "In Maintenance" ? "red" : "yellow"}>{h.activity}</Badge></td><td>{h.time}</td><td><Button variant="secondary" icon="download" onClick={() => downloadText(`serah-terima-${h.id}.txt`, `${h.id} · ${h.unit} · ${h.activity} · ${h.condition}`)}>Unduh bukti</Button></td></tr>)}</tbody></table></div>{!handovers.length && <div className="empty-state"><Icon name="history" size={30} /><h3>Belum ada serah terima pada sesi ini</h3><p>Aktivitas dari menu Scan QR akan tampil di sini.</p></div>}</section>
+    <section className="panel table-panel"><div className="panel__title"><div><h2>Pelacakan serah terima unit fisik</h2><p>Aktivitas terbaru berdasarkan nomor seri ItemStock</p></div><Badge tone="green">Logistik langsung</Badge></div><div className="table-wrap"><table><thead><tr><th>ID</th><th>Unit / Serial</th><th>Aktivitas</th><th>Waktu</th><th>Bukti</th></tr></thead><tbody>{handovers.map((h, i) => <tr key={i}><td><b>{h.id}</b></td><td>{h.unit}</td><td><Badge tone={h.activity === "Dikembalikan" ? "green" : h.activity === "In Maintenance" ? "red" : "yellow"}>{h.activity}</Badge></td><td>{h.time}</td><td><div className="row-actions">{h.photoId && <Button variant="secondary" icon="document" onClick={() => onPreviewPhoto(h.photoId!, h.photo || h.unit)}>Foto</Button>}<Button variant="secondary" icon="download" onClick={() => downloadText(`serah-terima-${h.id}.txt`, `${h.id} · ${h.unit} · ${h.activity} · ${h.condition}`)}>Unduh</Button></div></td></tr>)}</tbody></table></div>{!handovers.length && <div className="empty-state"><Icon name="history" size={30} /><h3>Belum ada serah terima pada sesi ini</h3><p>Aktivitas dari menu Scan QR akan tampil di sini.</p></div>}</section>
     <div className="handover-grid"><section className="panel"><div className="panel__title"><div><h2>Utilisasi per alat</h2><p>Persentase unit yang sedang digunakan</p></div></div>{catalog.map((item) => { const p = Math.round(((item.total - (stockLevels[item.title] ?? item.available)) / (item.total || 1)) * 100); return <div className="report-row" key={item.title}><span>{item.title}</span><div><i style={{ width: `${p}%` }} /></div><strong>{p}%</strong></div>; })}</section>
       <section className="report-card"><div className="report-card__art"><Icon name="chart" size={44} /></div><Badge tone="yellow">LAPORAN BULANAN</Badge><h2>Rekapitulasi Perkap {monthName}</h2><p>Stok, serial fisik, serah terima, keterlambatan, dan tindak lanjut melalui email.</p><div className="report-stats"><div><strong>{borrowings.length}</strong><span>Peminjaman</span></div><div><strong>{onTime}%</strong><span>Tepat waktu</span></div></div><Button variant="secondary" icon="download" onClick={() => downloadText("rekap-perkap.csv", "id,email,alat,tanggal_pinjam,status\n" + borrowings.map((b) => `${b.id},${b.email},${b.service},${b.borrowDate ?? ""},${b.status}`).join("\n"))}>Unduh data CSV</Button></section></div>
   </>;
@@ -717,17 +820,120 @@ function AddUserModal({ onClose, onAdd }: { onClose: () => void; onAdd: (user: {
   </form></div>;
 }
 
+function ServiceFormModal({ initial, onClose, onSave }: { initial: Service | null; onClose: () => void; onSave: (payload: ServicePayload) => Promise<{ ok: boolean; error?: string }> }) {
+  const isEdit = Boolean(initial);
+  const [title, setTitle] = useState(initial?.title ?? "");
+  const [category, setCategory] = useState(initial?.category ?? "Multimedia");
+  const [desc, setDesc] = useState(initial?.desc ?? "");
+  const [time, setTime] = useState(initial?.time ?? "Maks. 3 hari");
+  const [total, setTotal] = useState(String(initial?.total ?? 3));
+  const [prefix, setPrefix] = useState("");
+  const [icon, setIcon] = useState<IconName>(initial?.icon ?? "box");
+  const [tone, setTone] = useState(initial?.tone ?? "lavender");
+  const [saving, setSaving] = useState(false);
+  const [errMsg, setErrMsg] = useState("");
+
+  const icons: { value: IconName; label: string }[] = [
+    { value: "box", label: "Kotak / Umum" }, { value: "bell", label: "Audio / Sound" },
+    { value: "home", label: "Tenda / Ruang" }, { value: "calendar", label: "Kamera / Event" },
+    { value: "grid", label: "Meja / Furnitur" }, { value: "settings", label: "Kelistrikan / Teknis" },
+  ];
+  const tones = [
+    { value: "lavender", label: "Ungu" }, { value: "blue", label: "Biru" },
+    { value: "gold", label: "Emas" }, { value: "green", label: "Hijau" },
+    { value: "pink", label: "Merah Muda" }, { value: "gray", label: "Abu-abu" },
+  ];
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    const totalNum = parseInt(total, 10);
+    if (!title.trim() || !category.trim() || !Number.isInteger(totalNum) || totalNum < 1) return;
+    setSaving(true);
+    setErrMsg("");
+    const res = await onSave({
+      title: title.trim(),
+      category: category.trim(),
+      desc: desc.trim(),
+      time: time.trim() || "Maks. 3 hari",
+      total: isEdit ? undefined : totalNum,
+      prefix: isEdit ? undefined : prefix.trim() || undefined,
+      icon,
+      tone,
+    });
+    setSaving(false);
+    if (res.ok) onClose();
+    else setErrMsg(res.error || "Gagal menyimpan alat.");
+  };
+
+  return <div className="modal-backdrop" role="presentation"><form className="modal add-user-modal" role="dialog" aria-modal="true" aria-labelledby="svc-modal-title" onSubmit={submit}>
+    <div className="modal__head"><div className={`service-icon service-icon--${tone}`}><Icon name={icon} /></div><div><h2 id="svc-modal-title">{isEdit ? "Edit alat Perkap" : "Tambah alat baru"}</h2><p>{isEdit ? "Perbarui informasi katalog alat (sinkron otomatis ke PostgreSQL)." : "Tambahkan peralatan baru beserta nomor seri awal ke katalog."}</p></div><button type="button" className="icon-btn" onClick={onClose} aria-label="Tutup modal"><Icon name="close" /></button></div>
+    <div className="modal__body">
+      <div className="form-grid"><Field label="Nama alat" placeholder="Contoh: Mikrofon Wireless Shure" value={title} onChange={setTitle} /><Field label="Kategori" placeholder="Contoh: Audio, Multimedia, Logistik" value={category} onChange={setCategory} /></div>
+      <label className="field"><span>Deskripsi singkat</span><textarea placeholder="Jelaskan spesifikasi dan kelengkapan alat" value={desc} onChange={(e) => setDesc(e.target.value)} /></label>
+      <div className="form-grid">
+        <Field label="Batas durasi pinjam" placeholder="Contoh: Maks. 3 hari" value={time} onChange={setTime} />
+        {!isEdit && <Field label="Stok awal (unit)" type="number" placeholder="Contoh: 4" value={total} onChange={setTotal} />}
+      </div>
+      <div className="form-grid">
+        {!isEdit && <Field label="Prefix nomor seri (opsional)" placeholder="Contoh: MIC → MIC-001" value={prefix} onChange={setPrefix} />}
+        <label className="field"><span>Ikon</span><select className="role-select role-select--full" value={icon} onChange={(e) => setIcon(e.target.value as IconName)}>{icons.map((it) => <option key={it.value} value={it.value}>{it.label}</option>)}</select></label>
+        <label className="field"><span>Warna aksen</span><select className="role-select role-select--full" value={tone} onChange={(e) => setTone(e.target.value)}>{tones.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}</select></label>
+      </div>
+      {errMsg && <p className="upload-error"><Icon name="close" size={15} /> {errMsg}</p>}
+    </div>
+    <div className="modal__foot"><Button variant="secondary" onClick={onClose} disabled={saving}>Batalkan</Button><Button type="submit" icon={isEdit ? "check" : "plus"} disabled={saving || !title.trim() || !category.trim()}>{saving ? "Menyimpan..." : isEdit ? "Simpan Perubahan" : "Tambah Alat"}</Button></div>
+  </form></div>;
+}
+
+function TestSmtpModal({ defaultEmail, onClose, onTest }: { defaultEmail: string; onClose: () => void; onTest: (to?: string) => Promise<{ ok: boolean; to?: string; error?: string }> }) {
+  const [recipient, setRecipient] = useState(defaultEmail);
+  const [sending, setSending] = useState(false);
+  const [result, setResult] = useState<{ ok: boolean; msg: string } | null>(null);
+  const run = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!recipient.includes("@")) return;
+    setSending(true);
+    setResult(null);
+    const res = await onTest(recipient.trim());
+    setSending(false);
+    setResult(res.ok ? { ok: true, msg: `Email uji SMTP berhasil terkirim ke ${res.to || recipient}. Periksa kotak masuk / spam.` } : { ok: false, msg: res.error || "Pengiriman email uji gagal." });
+  };
+  return <div className="modal-backdrop" role="presentation"><form className="modal" role="dialog" aria-modal="true" aria-labelledby="smtp-modal-title" onSubmit={run}>
+    <div className="modal__head"><div className="modal__icon"><Icon name="mail" /></div><div><h2 id="smtp-modal-title">Uji Pengiriman Email SMTP</h2><p>Kirim 1 email uji langsung dari server backend untuk memastikan SMTP aktif.</p></div><button type="button" className="icon-btn" onClick={onClose} aria-label="Tutup modal"><Icon name="close" /></button></div>
+    <div className="modal__body">
+      <Field label="Email tujuan uji" type="email" icon="mail" placeholder="nama@email.com" value={recipient} onChange={setRecipient} />
+      {result && (result.ok ? <div className="security-note"><Icon name="check" size={18} /><div><strong>Berhasil terkirim</strong><span>{result.msg}</span></div></div> : <p className="upload-error"><Icon name="close" size={15} /> {result.msg}</p>)}
+    </div>
+    <div className="modal__foot"><Button variant="secondary" onClick={onClose} disabled={sending}>Tutup</Button><Button type="submit" icon="mail" disabled={sending || !recipient.includes("@")}>{sending ? "Mengirim uji..." : "Kirim Email Uji"}</Button></div>
+  </form></div>;
+}
+
 function AdminConsole({ section, ctx, userEmail }: { section: string; ctx: Ctx; userEmail: string }) {
   const { catalog, stockLevels, maintenance, borrowings, serialMap, audit, users } = ctx;
   const [query, setQuery] = useState("");
   const [showAddUser, setShowAddUser] = useState(false);
+  const [showTestSmtp, setShowTestSmtp] = useState(false);
+  const [serviceModal, setServiceModal] = useState<{ open: boolean; item: Service | null }>({ open: false, item: null });
 
-  if (section === "services") return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Master alat Perkap</h2><p>Konfigurasi total_stock, available_stock, dan ItemStock fisik.</p></div><Button variant="secondary" icon="download" onClick={() => downloadText("master-alat.csv", "alat,total_stock,available_stock\n" + catalog.map((item) => `${item.title},${item.total},${stockLevels[item.title] ?? item.available}`).join("\n"))}>Ekspor stok</Button></div><div className="config-grid">{catalog.map((item) => { const available = stockLevels[item.title] ?? item.available; const statuses = unitStatuses(item, available, maintenance, borrowings, serialMap); return <article className="panel config-card" key={item.title}><div className={`service-icon service-icon--${item.tone}`}><Icon name={item.icon} /></div><div className="config-card__heading"><div><span>{item.category}</span><h3>{item.title}</h3></div><label className="switch" title="Aktifkan alat"><input type="checkbox" defaultChecked /><span /></label></div><div className="stock-config"><div><label>total_stock</label><span><button onClick={() => ctx.editTotal(item.title, -1)}>−</button><strong>{item.total}</strong><button onClick={() => ctx.editTotal(item.title, 1)}>+</button></span></div><div><label>available_stock</label><span><button onClick={() => ctx.adjustStock(item.title, -1)}>−</button><strong>{available}</strong><button onClick={() => ctx.adjustStock(item.title, 1)}>+</button></span></div></div><div className="serial-preview"><div><strong>ItemStock · Nomor seri fisik</strong><Badge tone="gray">{item.serials.length} unit tercatat</Badge></div><p>{item.serials.map((serial) => { const st = statuses[serial] ?? "Tersedia"; return <span className="serial-health" key={serial}><code>{serial}</code><Badge tone={st === "Tersedia" ? "green" : st === "Perawatan" ? "red" : "yellow"}>{st}</Badge></span>; })}</p><Button variant="ghost" icon="plus" onClick={() => { const serial = window.prompt("Nomor seri unit baru (contoh: EPS-006)"); if (serial?.trim()) ctx.addSerial(item.title, serial.trim()); }}>Tambah ItemStock</Button></div></article>; })}</div></>;
+  if (section === "services") return <>
+    <div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Master alat Perkap</h2><p>Tambah, ubah, hapus alat, serta atur total_stock, available_stock, dan ItemStock fisik.</p></div><div className="row-actions"><Button variant="secondary" icon="download" onClick={() => downloadText("master-alat.csv", "alat,total_stock,available_stock\n" + catalog.map((item) => `${item.title},${item.total},${stockLevels[item.title] ?? item.available}`).join("\n"))}>Ekspor stok</Button><Button icon="plus" onClick={() => setServiceModal({ open: true, item: null })}>Tambah alat baru</Button></div></div>
+    <div className="config-grid">{catalog.map((item) => { const available = stockLevels[item.title] ?? item.available; const statuses = unitStatuses(item, available, maintenance, borrowings, serialMap); return <article className="panel config-card" key={item.id ?? item.title}><div className={`service-icon service-icon--${item.tone}`}><Icon name={item.icon} /></div><div className="config-card__heading"><div><span>{item.category} · {item.time}</span><h3>{item.title}</h3></div><div className="config-card__actions"><button type="button" className="chip-btn" onClick={() => setServiceModal({ open: true, item })} disabled={!item.id}>Edit</button><button type="button" className="chip-btn chip-btn--danger" onClick={() => { if (item.id && window.confirm(`Hapus alat "${item.title}" dari katalog?`)) void ctx.deleteService(item.id); }} disabled={!item.id}>Hapus</button></div></div><div className="stock-config"><div><label>total_stock</label><span><button onClick={() => ctx.editTotal(item.title, -1)}>−</button><strong>{item.total}</strong><button onClick={() => ctx.editTotal(item.title, 1)}>+</button></span></div><div><label>available_stock</label><span><button onClick={() => ctx.adjustStock(item.title, -1)}>−</button><strong>{available}</strong><button onClick={() => ctx.adjustStock(item.title, 1)}>+</button></span></div></div><div className="serial-preview"><div><strong>ItemStock · Nomor seri fisik</strong><Badge tone="gray">{item.serials.length} unit tercatat</Badge></div><p>{item.serials.map((serial) => { const st = statuses[serial] ?? "Tersedia"; return <span className="serial-health" key={serial}><code>{serial}</code><Badge tone={st === "Tersedia" ? "green" : st === "Perawatan" ? "red" : "yellow"}>{st}</Badge></span>; })}</p><Button variant="ghost" icon="plus" onClick={() => { const serial = window.prompt("Nomor seri unit baru (contoh: EPS-006)"); if (serial?.trim()) ctx.addSerial(item.title, serial.trim()); }}>Tambah ItemStock</Button></div></article>; })}</div>
+    {serviceModal.open && <ServiceFormModal initial={serviceModal.item} onClose={() => setServiceModal({ open: false, item: null })} onSave={(payload) => serviceModal.item?.id ? ctx.updateService(serviceModal.item.id, payload) : ctx.createService(payload)} />}
+  </>;
 
-  if (section === "audit") return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Log Aktivitas & Audit Trail</h2><p>Pembaruan inventaris, validasi, handover, dan email dengan timestamp dari PostgreSQL.</p></div><div className="row-actions"><Button variant="secondary" icon="history" onClick={() => void ctx.refresh()} disabled={ctx.loadingData}>{ctx.loadingData ? "Memuat..." : "Muat ulang"}</Button><Button variant="secondary" icon="download" onClick={() => downloadText("audit-perkap.csv", "timestamp,aktor,aktivitas,modul,target\n" + audit.map((a) => `${a.time},${a.actor},${a.activity},${a.module},${a.target}`).join("\n"))}>Ekspor log</Button></div></div><section className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Timestamp</th><th>Aktor</th><th>Aktivitas</th><th>Modul</th><th>Target</th><th>Status</th></tr></thead><tbody>{audit.map((row, i) => <tr key={i}><td><b>{row.time}</b></td><td>{row.actor}</td><td>{row.activity}</td><td><Badge tone={row.module === "Email Scheduler" ? "purple" : "gray"}>{row.module}</Badge></td><td><code>{row.target}</code></td><td><Badge tone="green">Berhasil</Badge></td></tr>)}</tbody></table></div>{!audit.length && <div className="empty-state"><Icon name="history" size={30} /><h3>{ctx.loadingData ? "Memuat log aktivitas..." : "Belum ada aktivitas"}</h3></div>}</section></>;
+  if (section === "audit") return <>
+    <div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Log Aktivitas & Audit Trail</h2><p>Pembaruan inventaris, validasi, handover, dan email dengan timestamp dari PostgreSQL.</p></div><div className="row-actions"><Button variant="secondary" icon="mail" onClick={() => setShowTestSmtp(true)}>Uji Email SMTP</Button><Button variant="secondary" icon="history" onClick={() => void ctx.refresh()} disabled={ctx.loadingData}>{ctx.loadingData ? "Memuat..." : "Muat ulang"}</Button><Button variant="secondary" icon="download" onClick={() => downloadText("audit-perkap.csv", "timestamp,aktor,aktivitas,modul,target\n" + audit.map((a) => `${a.time},${a.actor},${a.activity},${a.module},${a.target}`).join("\n"))}>Ekspor log</Button></div></div>
+    <section className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Timestamp</th><th>Aktor</th><th>Aktivitas</th><th>Modul</th><th>Target</th><th>Status</th></tr></thead><tbody>{audit.map((row, i) => <tr key={i}><td><b>{row.time}</b></td><td>{row.actor}</td><td>{row.activity}</td><td><Badge tone={row.module === "Email Scheduler" ? "purple" : "gray"}>{row.module}</Badge></td><td><code>{row.target}</code></td><td><Badge tone="green">Berhasil</Badge></td></tr>)}</tbody></table></div>{!audit.length && <div className="empty-state"><Icon name="history" size={30} /><h3>{ctx.loadingData ? "Memuat log aktivitas..." : "Belum ada aktivitas"}</h3></div>}</section>
+    {showTestSmtp && <TestSmtpModal defaultEmail={userEmail} onClose={() => setShowTestSmtp(false)} onTest={ctx.testSmtp} />}
+  </>;
 
   const visibleUsers = users.filter((user) => user.name.toLowerCase().includes(query.toLowerCase()) || user.email.toLowerCase().includes(query.toLowerCase()));
-  return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Kelola user</h2><p>Kelola akses peminjam, petugas gudang, dan administrator (tersinkron database).</p></div><div className="row-actions"><Button variant="secondary" icon="history" onClick={() => void ctx.refresh()} disabled={ctx.loadingData}>{ctx.loadingData ? "Memuat..." : "Muat ulang"}</Button><Button icon="plus" onClick={() => setShowAddUser(true)}>Tambah pengguna</Button></div></div><section className="panel table-panel"><div className="table-toolbar"><label className="search"><Icon name="search" size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Cari nama atau email..." /></label></div><div className="table-wrap"><table><thead><tr><th>Pengguna</th><th>Email</th><th>Peran</th><th>Fakultas / Unit</th><th>Status</th><th>Tindakan</th></tr></thead><tbody>{visibleUsers.map((user) => <tr key={user.email}><td><div className="person"><span className="avatar avatar--small">{initialsOf(user.name || user.email)}</span><strong>{user.name}</strong></div></td><td>{user.email}</td><td><Badge tone={user.role === "admin" ? "red" : user.role === "staff" ? "purple" : "gray"}>{roleLabels[user.role]}</Badge></td><td>{user.unit}</td><td><Badge tone={user.active ? "green" : "gray"}>{user.active ? "Aktif" : "Nonaktif"}</Badge></td><td><div className="row-actions"><Button variant="secondary" disabled={user.email === userEmail} onClick={() => ctx.toggleUserActive(user.email, !user.active)}>{user.active ? "Nonaktifkan" : "Aktifkan"}</Button><Button variant="danger" disabled={user.email === userEmail} onClick={() => { if (window.confirm(`Hapus pengguna ${user.email}?`)) ctx.deleteUser(user.email); }}>Hapus</Button></div></td></tr>)}</tbody></table></div>{!visibleUsers.length && <div className="empty-state"><Icon name="users" size={30} /><h3>{ctx.loadingData ? "Memuat data pengguna..." : "Belum ada data pengguna"}</h3>{!ctx.loadingData && <p>Pengguna baru akan muncul otomatis setelah login Google pertama kali atau ditambahkan lewat tombol Tambah pengguna.</p>}</div>}</section>{showAddUser && <AddUserModal onClose={() => setShowAddUser(false)} onAdd={ctx.createUser} />}</>;
+  return <>
+    <div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Kelola user</h2><p>Ubah peran, aktifkan/nonaktifkan, atau tambah akses pengguna (tersinkron real-time).</p></div><div className="row-actions"><Button variant="secondary" icon="mail" onClick={() => setShowTestSmtp(true)}>Uji SMTP</Button><Button variant="secondary" icon="history" onClick={() => void ctx.refresh()} disabled={ctx.loadingData}>{ctx.loadingData ? "Memuat..." : "Muat ulang"}</Button><Button icon="plus" onClick={() => setShowAddUser(true)}>Tambah pengguna</Button></div></div>
+    <section className="panel table-panel"><div className="table-toolbar"><label className="search"><Icon name="search" size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Cari nama atau email..." /></label></div><div className="table-wrap"><table><thead><tr><th>Pengguna</th><th>Email</th><th>Peran</th><th>Fakultas / Unit</th><th>Status</th><th>Tindakan</th></tr></thead><tbody>{visibleUsers.map((user) => <tr key={user.email}><td><div className="person"><span className="avatar avatar--small">{initialsOf(user.name || user.email)}</span><strong>{user.name}</strong></div></td><td>{user.email}</td><td><select className="role-select" aria-label={`Ubah peran ${user.email}`} value={user.role} disabled={user.email === userEmail} onChange={(e) => void ctx.changeUserRole(user.email, e.target.value as Role)}><option value="student">Mahasiswa</option><option value="staff">Petugas Perkap</option><option value="admin">Super Admin</option></select></td><td>{user.unit}</td><td><Badge tone={user.active ? "green" : "gray"}>{user.active ? "Aktif" : "Nonaktif"}</Badge></td><td><div className="row-actions"><Button variant="secondary" disabled={user.email === userEmail} onClick={() => ctx.toggleUserActive(user.email, !user.active)}>{user.active ? "Nonaktifkan" : "Aktifkan"}</Button><Button variant="danger" disabled={user.email === userEmail} onClick={() => { if (window.confirm(`Hapus pengguna ${user.email}?`)) ctx.deleteUser(user.email); }}>Hapus</Button></div></td></tr>)}</tbody></table></div>{!visibleUsers.length && <div className="empty-state"><Icon name="users" size={30} /><h3>{ctx.loadingData ? "Memuat data pengguna..." : "Belum ada data pengguna"}</h3>{!ctx.loadingData && <p>Pengguna baru akan muncul otomatis setelah login Google pertama kali atau ditambahkan lewat tombol Tambah pengguna.</p>}</div>}</section>
+    {showAddUser && <AddUserModal onClose={() => setShowAddUser(false)} onAdd={ctx.createUser} />}
+    {showTestSmtp && <TestSmtpModal defaultEmail={userEmail} onClose={() => setShowTestSmtp(false)} onTest={ctx.testSmtp} />}
+  </>;
 }
 
 /* ============================== DASHBOARD ============================== */
@@ -742,6 +948,7 @@ function Dashboard({ realRole, userEmail, onLogout, ctx }: { realRole: Role; use
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [followup, setFollowup] = useState<{ email: string; id: string } | null>(null);
+  const [photoPreview, setPhotoPreview] = useState<{ id: string; label: string } | null>(null);
   const [showSyncToast, setShowSyncToast] = useState(false);
 
   const roleNav: Record<Role, NavItem[]> = {
@@ -768,10 +975,10 @@ function Dashboard({ realRole, userEmail, onLogout, ctx }: { realRole: Role; use
     : <StudentCatalog services={catalog} stockLevels={stockLevels} onApply={(s) => { setSelectedService(s); setActive("request"); }} />;
 
   const staffContent = active === "loans" ? <ActiveLoans borrowings={borrowings} catalog={catalog} serialMap={serialMap} onFollowup={(email, id) => setFollowup({ email, id })} />
-    : active === "scanner" ? <QRScanner borrowings={borrowings} catalog={catalog} serialMap={serialMap} handovers={handovers} onStatus={ctx.setStatus} onMaintenance={ctx.addMaintenance} onHandover={ctx.addHandover} />
-    : active === "maintenance" ? <MaintenancePanel items={maintenance} onUpdate={ctx.updateMaintenance} onResolve={ctx.resolveMaintenance} />
+    : active === "scanner" ? <QRScanner borrowings={borrowings} catalog={catalog} serialMap={serialMap} handovers={handovers} onStatus={ctx.setStatus} onMaintenance={ctx.addMaintenance} onHandover={ctx.addHandover} onUploadPhoto={ctx.uploadPhoto} onPreviewPhoto={(id, label) => setPhotoPreview({ id, label })} />
+    : active === "maintenance" ? <MaintenancePanel items={maintenance} onUpdate={ctx.updateMaintenance} onResolve={ctx.resolveMaintenance} onPreviewPhoto={(id, label) => setPhotoPreview({ id, label })} />
     : active === "inventory" ? <InventoryStock catalog={catalog} stockLevels={stockLevels} maintenance={maintenance} borrowings={borrowings} serialMap={serialMap} />
-    : active === "reports" ? <Reports borrowings={borrowings} catalog={catalog} handovers={handovers} stockLevels={stockLevels} />
+    : active === "reports" ? <Reports borrowings={borrowings} catalog={catalog} handovers={handovers} stockLevels={stockLevels} onPreviewPhoto={(id, label) => setPhotoPreview({ id, label })} />
     : <StaffValidation borrowings={borrowings} onOpenPdf={ctx.openDocument} onUpdateStatus={ctx.setStatus} />;
 
   const pendingCount = borrowings.filter((b) => isPending(b.status)).length;
@@ -786,6 +993,7 @@ function Dashboard({ realRole, userEmail, onLogout, ctx }: { realRole: Role; use
       </div>
       {showSyncToast && <section className="sync-toast" role="status"><div className="sync-toast__icon"><Icon name="check" /></div><div><strong>Pengajuan Berhasil Dikirim!</strong><span>Tersinkron dengan database PostgreSQL. Stok telah direservasi.</span></div><button onClick={() => setShowSyncToast(false)} aria-label="Tutup notifikasi"><Icon name="close" size={18} /></button><i /></section>}
       {followup && <FollowupModal loanId={followup.id} email={followup.email} onClose={() => setFollowup(null)} onSend={ctx.sendFollowup} />}
+      {photoPreview && <PhotoPreviewModal photoId={photoPreview.id} label={photoPreview.label} loadPhotoUrl={ctx.loadPhotoUrl} onClose={() => setPhotoPreview(null)} />}
     </div>
   );
 }
@@ -810,6 +1018,7 @@ export default function App() {
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [loadingData, setLoadingData] = useState(false);
   const [files, setFiles] = useState<Record<string, string>>({});
+  const [photoUrls, setPhotoUrls] = useState<Record<string, string>>({});
   const [assign, setAssign] = useState<Record<string, string>>({});
 
   const authHeaders = (json = false): Record<string, string> => ({
@@ -827,12 +1036,13 @@ export default function App() {
   const handleLogout = () => {
     try { sessionStorage.removeItem("perkap_session"); } catch { /* abaikan */ }
     Object.values(files).forEach((u) => URL.revokeObjectURL(u));
-    setSession(null); setBorrowings([]); setRawServices([]); setMaintenance([]); setHandovers([]); setAudit([]); setUsers([]); setFiles({}); setAssign({});
+    Object.values(photoUrls).forEach((u) => URL.revokeObjectURL(u));
+    setSession(null); setBorrowings([]); setRawServices([]); setMaintenance([]); setHandovers([]); setAudit([]); setUsers([]); setFiles({}); setPhotoUrls({}); setAssign({});
   };
 
-  const refreshData = async (activeSession = session) => {
+  const refreshData = async (activeSession = session, silent = false) => {
     if (!activeSession) return;
-    setLoadingData(true);
+    if (!silent) setLoadingData(true);
     try {
       const headers = { Authorization: `Bearer ${activeSession.token}` };
       let unauthorized = false;
@@ -864,13 +1074,20 @@ export default function App() {
       if (Array.isArray(usrData)) setUsers(usrData.map(normalizeUser));
       if (Array.isArray(audData)) setAudit(audData);
     } finally {
-      setLoadingData(false);
+      if (!silent) setLoadingData(false);
     }
   };
 
   useEffect(() => {
     if (!session) return;
-    void refreshData(session);
+    void refreshData(session, false);
+    const onVisible = () => { if (!document.hidden) void refreshData(session, true); };
+    document.addEventListener("visibilitychange", onVisible);
+    const timer = window.setInterval(() => { if (!document.hidden) void refreshData(session, true); }, 30000);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.clearInterval(timer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);
 
@@ -994,7 +1211,7 @@ export default function App() {
       const res = await fetch(`${API}/maintenance`, {
         method: "POST",
         headers: authHeaders(true),
-        body: JSON.stringify({ serial: item.serial, item: item.item, issue: item.issue, photo: item.photo, loanId: item.loanId }),
+        body: JSON.stringify({ serial: item.serial, item: item.item, issue: item.issue, photo: item.photo, photoId: item.photoId, loanId: item.loanId }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { window.alert(data.message || "Gagal mencatat maintenance."); return; }
@@ -1032,10 +1249,65 @@ export default function App() {
       const res = await fetch(`${API}/handovers`, {
         method: "POST",
         headers: authHeaders(true),
-        body: JSON.stringify({ id: entry.id, unit: entry.unit, activity: entry.activity, condition: entry.condition, photo: entry.photo }),
+        body: JSON.stringify({ id: entry.id, unit: entry.unit, activity: entry.activity, condition: entry.condition, photo: entry.photo, photoId: entry.photoId }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { window.alert(data.message || "Gagal mencatat handover."); return; }
+      await refreshData();
+    } catch { window.alert("Gagal terhubung ke server backend."); }
+  };
+
+  const uploadPhoto = async (file: File): Promise<{ ok: boolean; id?: string; filename?: string; error?: string }> => {
+    try {
+      const { dataUrl, filename } = await compressImageToDataUrl(file);
+      const res = await fetch(`${API}/photos`, { method: "POST", headers: authHeaders(true), body: JSON.stringify({ filename, dataUrl }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) return { ok: false, error: data.message || "Gagal mengunggah foto bukti." };
+      return { ok: true, id: String(data.id), filename: data.filename || filename };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || "Gagal memproses foto bukti." };
+    }
+  };
+
+  const loadPhotoUrl = async (photoId: string): Promise<string | null> => {
+    if (photoUrls[photoId]) return photoUrls[photoId];
+    try {
+      const res = await fetch(`${API}/photos/${encodeURIComponent(photoId)}`, { headers: authHeaders() });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      setPhotoUrls((prev) => ({ ...prev, [photoId]: url }));
+      return url;
+    } catch {
+      return null;
+    }
+  };
+
+  const createService = async (payload: ServicePayload): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch(`${API}/services`, { method: "POST", headers: authHeaders(true), body: JSON.stringify(payload) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) return { ok: false, error: data.message || "Gagal menambah alat baru." };
+      await refreshData();
+      return { ok: true };
+    } catch { return { ok: false, error: "Gagal terhubung ke server backend." }; }
+  };
+
+  const updateService = async (id: number, payload: ServicePayload): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch(`${API}/services/${id}`, { method: "PUT", headers: authHeaders(true), body: JSON.stringify(payload) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) return { ok: false, error: data.message || "Gagal memperbarui alat." };
+      await refreshData();
+      return { ok: true };
+    } catch { return { ok: false, error: "Gagal terhubung ke server backend." }; }
+  };
+
+  const deleteService = async (id: number) => {
+    try {
+      const res = await fetch(`${API}/services/${id}`, { method: "DELETE", headers: authHeaders() });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { window.alert(data.message || "Gagal menghapus alat."); return; }
       await refreshData();
     } catch { window.alert("Gagal terhubung ke server backend."); }
   };
@@ -1048,6 +1320,19 @@ export default function App() {
       await refreshData();
       return { ok: true };
     } catch { return { ok: false, error: "Gagal terhubung ke server backend." }; }
+  };
+
+  const changeUserRole = async (targetEmail: string, role: Role) => {
+    try {
+      const res = await fetch(`${API}/users/${encodeURIComponent(targetEmail)}`, {
+        method: "PUT",
+        headers: authHeaders(true),
+        body: JSON.stringify({ role }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { window.alert(data.message || "Gagal mengubah peran pengguna."); return; }
+      await refreshData();
+    } catch { window.alert("Gagal terhubung ke server backend."); }
   };
 
   const toggleUserActive = async (targetEmail: string, active: boolean) => {
@@ -1091,8 +1376,24 @@ export default function App() {
     }
   };
 
+  const testSmtp = async (to?: string): Promise<{ ok: boolean; to?: string; error?: string }> => {
+    try {
+      const res = await fetch(`${API}/admin/test-smtp`, {
+        method: "POST",
+        headers: authHeaders(true),
+        body: JSON.stringify(to ? { to } : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) return { ok: false, error: data.message || "Uji SMTP gagal." };
+      await refreshData();
+      return { ok: true, to: data.to };
+    } catch {
+      return { ok: false, error: "Gagal terhubung ke server backend." };
+    }
+  };
+
   const serialMap = assign;
-  const ctx: Ctx = { catalog, borrowings, stockLevels, maintenance, handovers, audit, users, loadingData, files, serialMap, refresh: () => refreshData(), submit, setStatus, openDocument, addMaintenance, updateMaintenance, resolveMaintenance, adjustStock, editTotal, addSerial, addHandover, createUser, toggleUserActive, deleteUser, sendFollowup, log };
+  const ctx: Ctx = { catalog, borrowings, stockLevels, maintenance, handovers, audit, users, loadingData, files, serialMap, refresh: () => refreshData(), submit, setStatus, openDocument, uploadPhoto, loadPhotoUrl, addMaintenance, updateMaintenance, resolveMaintenance, adjustStock, editTotal, addSerial, createService, updateService, deleteService, addHandover, createUser, changeUserRole, toggleUserActive, deleteUser, sendFollowup, testSmtp, log };
 
   return session ? <Dashboard realRole={session.role} userEmail={session.email} onLogout={handleLogout} ctx={ctx} /> : <Login onLogin={handleLogin} />;
 }
