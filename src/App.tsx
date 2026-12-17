@@ -34,12 +34,13 @@ type Ctx = {
   editTotal: (service: string, delta: number) => void;
   addSerial: (service: string, serial: string) => void;
   addHandover: (entry: HandoverEntry) => void;
+  sendFollowup: (loanId: string, to: string, subject: string, message: string) => Promise<{ ok: boolean; sent?: boolean; error?: string }>;
   log: (actor: string, activity: string, module: string, target: string) => void;
 };
 
 /* ============================== CONSTANTS ============================== */
-const API = "https://perkap-backend.vercel.app/api";
-const GOOGLE_CLIENT_ID = "526565725097-uhj6ubjrgtvtlc0i07beoqip2blr4i1q.apps.googleusercontent.com";
+const API = (import.meta.env.VITE_API_URL || "https://perkap-backend.vercel.app/api").replace(/\/$/, "");
+const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || "526565725097-uhj6ubjrgtvtlc0i07beoqip2blr4i1q.apps.googleusercontent.com";
 const roleLabels: Record<Role, string> = { student: "Mahasiswa", staff: "Petugas Perkap", admin: "Super Admin" };
 
 const iconPaths: Record<IconName, ReactNode> = {
@@ -247,7 +248,7 @@ function LiveCountdown({ target, label }: { target: Date | null; label: string }
 }
 
 /* ============================== LOGIN (GOOGLE) ============================== */
-function Login({ onLogin }: { onLogin: (role: Role, email: string) => void }) {
+function Login({ onLogin }: { onLogin: (role: Role, email: string, token: string) => void }) {
   const [errorMsg, setErrorMsg] = useState("");
   const [loading, setLoading] = useState(false);
 
@@ -269,7 +270,7 @@ function Login({ onLogin }: { onLogin: (role: Role, email: string) => void }) {
         body: JSON.stringify({ token: accessToken, email: userInfo.email, name: userInfo.name }),
       });
       const data = await res.json();
-      if (res.ok && data.success) onLogin(data.role, data.email);
+      if (res.ok && data.success) onLogin(data.role, data.email, data.token);
       else setErrorMsg(data.message || "Login gagal. Gunakan email kampus.");
     } catch (_err) {
       setErrorMsg("Gagal terhubung ke server backend.");
@@ -291,31 +292,27 @@ function Login({ onLogin }: { onLogin: (role: Role, email: string) => void }) {
 
   return (
     <main className="login">
-      <div className="login__orb login__orb--one" />
-      <div className="login__orb login__orb--two" />
-      <section className="login__intro">
-        <div className="login__university">UNIVERSITAS KATOLIK</div>
-        <h1>Logistik kampus,<br /><em>lebih tertata.</em></h1>
-        <p>Satu pintu untuk peminjaman alat, perlengkapan, dan logistik kegiatan kampus.</p>
-        <div className="login__stats"><div><strong>24/7</strong><span>Akses portal</span></div><div><strong>120+</strong><span>Unit peralatan</span></div><div><strong>4.9</strong><span>Rating layanan</span></div></div>
-      </section>
-      <div className="login__card">
+      <div className="login__card" role="region" aria-label="Form login portal">
         <Logo />
         <div className="login__heading">
           <span>Selamat datang kembali</span>
           <h2>Sistem Peminjaman Alat Perkap - Unika</h2>
           <p>Login khusus menggunakan email resmi kampus.</p>
         </div>
-        {errorMsg && <div className="alert-error">{errorMsg}</div>}
+        {errorMsg && <div className="alert-error" role="alert">{errorMsg}</div>}
         <div className="google-wrap">
           <button className="google-btn" onClick={handleGoogleRedirectLogin} disabled={loading}>
-            <svg width="18" height="18" viewBox="0 0 24 24"><path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.66-5.17 3.66-8.87z" /><path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.13 0-5.78-2.11-6.73-4.96H1.18v3.14C3.15 21.31 7.22 24 12 24z" /><path fill="#FBBC05" d="M5.27 14.24c-.25-.72-.38-1.49-.38-2.24s.13-1.52.38-2.24V6.62H1.18C.43 8.13 0 9.84 0 12s.43 3.87 1.18 5.38l4.09-3.14z" /><path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.22 0 3.15 2.69 1.18 6.62l4.09 3.14c.95-2.85 3.6-4.96 6.73-4.96z" /></svg>
-            <span>{loading ? "Memverifikasi akun..." : "Masuk dengan Google Kampus"}</span>
+            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+              <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.66-5.17 3.66-8.87z" />
+              <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.13 0-5.78-2.11-6.73-4.96H1.18v3.14C3.15 21.31 7.22 24 12 24z" />
+              <path fill="#FBBC05" d="M5.27 14.24c-.25-.72-.38-1.49-.38-2.24s.13-1.52.38-2.24V6.62H1.18C.43 8.13 0 9.84 0 12s.43 3.87 1.18 5.38l4.09-3.14z" />
+              <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.22 0 3.15 2.69 1.18 6.62l4.09 3.14c.95-2.85 3.6-4.96 6.73-4.96z" />
+            </svg>
+            <span>{loading ? "Memverifikasi akun…" : "Masuk dengan Google Kampus"}</span>
           </button>
         </div>
         <p className="login__help"><Icon name="help" size={16} /> Butuh bantuan? Hubungi <b>PERKAP UNIKA</b></p>
       </div>
-      <div className="login__footer">© 2026 Universitas Katolik Soegijapranata · Semarang</div>
     </main>
   );
 }
@@ -405,7 +402,7 @@ function StudentRequestForm({ service, catalog, borrowings, mine, onBack, onSubm
   const validateFile = (selected?: File) => {
     if (!selected) return;
     if (selected.type !== "application/pdf" || !selected.name.toLowerCase().endsWith(".pdf")) { setFile(null); setError("Format tidak didukung. Surat Permohonan Peminjaman wajib berupa PDF (.pdf)."); return; }
-    if (selected.size > 5 * 1024 * 1024) { setFile(null); setError("Ukuran file melebihi batas maksimum 5 MB."); return; }
+    if (selected.size > 3 * 1024 * 1024) { setFile(null); setError("Ukuran file melebihi batas maksimum 3 MB."); return; }
     setFile(selected);
     setError("");
   };
@@ -436,7 +433,7 @@ function StudentRequestForm({ service, catalog, borrowings, mine, onBack, onSubm
         <label className={`upload-box upload-box--large ${error ? "upload-box--error" : ""} ${file ? "upload-box--success" : ""}`} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); validateFile(event.dataTransfer.files[0]); }}>
           <input type="file" accept=".pdf,application/pdf" onChange={(event) => validateFile(event.target.files?.[0])} />
           <div className="upload-box__icon"><Icon name={file ? "check" : "upload"} size={24} /></div><strong>{file ? file.name : "Unggah Surat Permohonan (PDF)"}</strong>
-          <span>{file ? `${(file.size / 1024 / 1024).toFixed(2)} MB · Siap dikirim` : "Tarik dan lepas file ke area ini"}</span><span className="file-rule"><b>Hanya PDF (.pdf)</b><i />Maksimum 5 MB</span><span className="file-picker">{file ? "Ganti file PDF" : "Pilih file PDF"}</span>
+          <span>{file ? `${(file.size / 1024 / 1024).toFixed(2)} MB · Siap dikirim` : "Tarik dan lepas file ke area ini"}</span><span className="file-rule"><b>Hanya PDF (.pdf)</b><i />Maksimum 3 MB</span><span className="file-picker">{file ? "Ganti file PDF" : "Pilih file PDF"}</span>
         </label>{error && <p className="upload-error"><Icon name="close" size={15} /> {error}</p>}
       </div>
       {submitError && <p className="upload-error"><Icon name="close" size={15} /> {submitError}</p>}
@@ -536,12 +533,29 @@ function ActiveLoans({ borrowings, catalog, serialMap, onFollowup }: { borrowing
   </>;
 }
 
-function FollowupModal({ email, onClose, onSent }: { email: string; onClose: () => void; onSent: (email: string) => void }) {
+function FollowupModal({ loanId, email, onClose, onSend }: { loanId: string; email: string; onClose: () => void; onSend: (loanId: string, to: string, subject: string, message: string) => Promise<{ ok: boolean; sent?: boolean; error?: string }> }) {
   const [sent, setSent] = useState(false);
+  const [delivered, setDelivered] = useState(true);
+  const [sending, setSending] = useState(false);
+  const [errMsg, setErrMsg] = useState("");
   const [recipient, setRecipient] = useState(email);
   const [subject, setSubject] = useState("Pengingat: Segera Kembalikan Alat Perkap yang Dipinjam");
   const [message, setMessage] = useState("Yth. Peminjam,\n\nMasa peminjaman alat Perkap Anda telah berakhir. Mohon segera mengembalikan unit beserta seluruh kelengkapannya ke Gudang Perkap.\n\nTerima kasih.\nUnit Perkap UNIKA");
-  return <div className="modal-backdrop" role="presentation"><section className="modal" role="dialog" aria-modal="true"><div className="modal__head"><div className="modal__icon"><Icon name={sent ? "check" : "mail"} /></div><div><h2>{sent ? "Email berhasil dikirim" : "Kirim email follow-up"}</h2><p>{sent ? "Email tercatat pada audit trail." : "Pemicu manual untuk pengingat pengembalian alat."}</p></div><button className="icon-btn" onClick={onClose} aria-label="Tutup modal"><Icon name="close" /></button></div>{sent ? <div className="success-state"><div><Icon name="check" size={32} /></div><strong>Email pengingat terkirim</strong><p>Notifikasi dikirim kepada {recipient}.</p><Button onClick={onClose}>Selesai</Button></div> : <><div className="modal__body"><label className="field"><span>Penerima</span><div className="field__control"><Icon name="mail" size={18} /><input type="email" value={recipient} onChange={(event) => setRecipient(event.target.value)} /></div></label><label className="field"><span>Subjek</span><div className="field__control"><input value={subject} onChange={(event) => setSubject(event.target.value)} /></div></label><label className="field"><span>Pesan</span><textarea value={message} onChange={(event) => setMessage(event.target.value)} /></label><div className="email-note"><Icon name="clock" size={17} /> Scheduler otomatis berikutnya: besok, 08:00 WIB</div></div><div className="modal__foot"><Button variant="secondary" onClick={onClose}>Batalkan</Button><Button icon="mail" disabled={!recipient.includes("@") || !subject.trim() || !message.trim()} onClick={() => { onSent(recipient); setSent(true); }}>Kirim Email Pengingat Sekarang</Button></div></>}</section></div>;
+
+  const submitFollowup = async () => {
+    setSending(true);
+    setErrMsg("");
+    const res = await onSend(loanId, recipient, subject, message);
+    setSending(false);
+    if (res.ok) {
+      setDelivered(Boolean(res.sent));
+      setSent(true);
+    } else {
+      setErrMsg(res.error || "Gagal mengirim email follow-up.");
+    }
+  };
+
+  return <div className="modal-backdrop" role="presentation"><section className="modal" role="dialog" aria-modal="true"><div className="modal__head"><div className="modal__icon"><Icon name={sent ? "check" : "mail"} /></div><div><h2>{sent ? (delivered ? "Email berhasil dikirim" : "Follow-up tercatat") : "Kirim email follow-up"}</h2><p>{sent ? (delivered ? "Email SMTP terkirim dan tercatat pada audit trail." : "Tercatat di audit trail (SMTP server belum aktif).") : "Pemicu manual untuk pengingat pengembalian alat."}</p></div><button className="icon-btn" onClick={onClose} aria-label="Tutup modal"><Icon name="close" /></button></div>{sent ? <div className="success-state"><div><Icon name="check" size={32} /></div><strong>{delivered ? "Email pengingat terkirim" : "Follow-up tercatat"}</strong><p>Penerima: {recipient}.</p><Button onClick={onClose}>Selesai</Button></div> : <><div className="modal__body"><label className="field"><span>Penerima</span><div className="field__control"><Icon name="mail" size={18} /><input type="email" value={recipient} onChange={(event) => setRecipient(event.target.value)} /></div></label><label className="field"><span>Subjek</span><div className="field__control"><input value={subject} onChange={(event) => setSubject(event.target.value)} /></div></label><label className="field"><span>Pesan</span><textarea value={message} onChange={(event) => setMessage(event.target.value)} /></label>{errMsg && <p className="upload-error"><Icon name="close" size={15} /> {errMsg}</p>}<div className="email-note"><Icon name="clock" size={17} /> Scheduler otomatis berikutnya: besok, 08:00 WIB</div></div><div className="modal__foot"><Button variant="secondary" onClick={onClose} disabled={sending}>Batalkan</Button><Button icon="mail" disabled={sending || !recipient.includes("@") || !subject.trim() || !message.trim()} onClick={submitFollowup}>{sending ? "Mengirim..." : "Kirim Email Pengingat Sekarang"}</Button></div></>}</section></div>;
 }
 
 function UnitDetailModal({ item, serial, status, onClose }: { item: Service; serial: string; status: PhysicalUnitStatus; onClose: () => void }) {
@@ -733,15 +747,22 @@ function Dashboard({ realRole, userEmail, onLogout, ctx }: { realRole: Role; use
         {realRole === "admin" && <div className="role-switcher"><span>Pratinjau portal:</span>{(Object.keys(roleLabels) as Role[]).map((item) => <button className={item === role ? "active" : ""} onClick={() => setView(item)} key={item}>{roleLabels[item]}</button>)}</div>}
       </div>
       {showSyncToast && <section className="sync-toast" role="status"><div className="sync-toast__icon"><Icon name="check" /></div><div><strong>Pengajuan Berhasil Dikirim!</strong><span>Tersinkron dengan database PostgreSQL. Stok telah direservasi.</span></div><button onClick={() => setShowSyncToast(false)} aria-label="Tutup notifikasi"><Icon name="close" size={18} /></button><i /></section>}
-      {followup && <FollowupModal email={followup.email} onClose={() => setFollowup(null)} onSent={(email) => ctx.log(userEmail, "Email follow-up overdue terkirim", "Email Scheduler", `${followup.id} → ${email}`)} />}
+      {followup && <FollowupModal loanId={followup.id} email={followup.email} onClose={() => setFollowup(null)} onSend={ctx.sendFollowup} />}
     </div>
   );
 }
 
 /* ============================== APP ============================== */
 export default function App() {
-  const [session, setSession] = useState<{ role: Role; email: string } | null>(() => {
-    try { const raw = sessionStorage.getItem("perkap_session"); return raw ? JSON.parse(raw) : null; } catch { return null; }
+  const [session, setSession] = useState<{ role: Role; email: string; token: string } | null>(() => {
+    try {
+      const raw = sessionStorage.getItem("perkap_session");
+      if (!raw) return null;
+      const saved = JSON.parse(raw);
+      return saved?.token && saved?.email && saved?.role ? saved : null;
+    } catch {
+      return null;
+    }
   });
   const [rawServices, setRawServices] = useState<any[]>([]);
   const [borrowings, setBorrowings] = useState<Borrowing[]>([]);
@@ -757,8 +778,8 @@ export default function App() {
 
   const log = (actor: string, activity: string, module: string, target: string) => setAudit((c) => [{ time: nowLabel(), actor, activity, module, target }, ...c]);
 
-  const handleLogin = (role: Role, mail: string) => {
-    const next = { role, email: mail };
+  const handleLogin = (role: Role, mail: string, token: string) => {
+    const next = { role, email: mail, token };
     try { sessionStorage.setItem("perkap_session", JSON.stringify(next)); } catch { /* abaikan */ }
     setSession(next);
     setAudit((c) => [{ time: nowLabel(), actor: mail, activity: `Login (${roleLabels[role]})`, module: "Auth", target: mail }, ...c]);
@@ -771,8 +792,9 @@ export default function App() {
 
   useEffect(() => {
     if (!session) return;
-    fetch(`${API}/services`).then((r) => r.json()).then((d) => { if (Array.isArray(d)) setRawServices(d); }).catch(() => {});
-    fetch(`${API}/borrowings`).then((r) => r.json()).then((d) => { if (Array.isArray(d)) setBorrowings(d.map(normalizeBorrowing)); }).catch(() => {});
+    const headers = { Authorization: `Bearer ${session.token}` };
+    fetch(`${API}/services`, { headers }).then((r) => r.json()).then((d) => { if (Array.isArray(d)) setRawServices(d); }).catch(() => {});
+    fetch(`${API}/borrowings`, { headers }).then((r) => r.json()).then((d) => { if (Array.isArray(d)) setBorrowings(d.map(normalizeBorrowing)); }).catch(() => {});
   }, [session]);
 
   const catalog = useMemo<Service[]>(() => {
@@ -830,7 +852,7 @@ export default function App() {
 
   const submit = async (service: string, purpose: string, file: File, borrowDate: string): Promise<string | null> => {
     try {
-      const res = await fetch(`${API}/borrow`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email, service, purpose, borrowDate, file: file.name }) });
+      const res = await fetch(`${API}/borrow`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${session?.token ?? ""}` }, body: JSON.stringify({ email, service, purpose, borrowDate, file: file.name }) });
       const data = await res.json();
       if (!res.ok || !data.success) return null;
       const id = String(data.id);
@@ -851,7 +873,7 @@ export default function App() {
     setBorrowings((prev) => prev.map((x) => (x.id === id ? { ...x, status } : x)));
     log(email, `Status ${b.status} → ${status}`, "Borrowing", id);
     try {
-      await fetch(`${API}/borrowings/${id}/status`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status }) });
+      await fetch(`${API}/borrowings/${id}/status`, { method: "PUT", headers: { "Content-Type": "application/json", Authorization: `Bearer ${session?.token ?? ""}` }, body: JSON.stringify({ status }) });
     } catch (_err) { /* ditampilkan lokal saja bila server tidak terjangkau */ }
   };
 
@@ -873,9 +895,24 @@ export default function App() {
     setHandovers((c) => [entry, ...c]);
     log(email, `Handover: ${entry.activity}`, "Handover", entry.id);
   };
+  const sendFollowup = async (loanId: string, to: string, subject: string, message: string): Promise<{ ok: boolean; sent?: boolean; error?: string }> => {
+    try {
+      const res = await fetch(`${API}/borrowings/${encodeURIComponent(loanId)}/followup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${session?.token ?? ""}` },
+        body: JSON.stringify({ to, subject, message }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) return { ok: false, error: data.message || "Gagal mengirim email follow-up." };
+      log(email, data.sent ? "Email follow-up overdue terkirim" : "Follow-up overdue dicatat (SMTP belum aktif)", "Email Scheduler", `${loanId} → ${to}`);
+      return { ok: true, sent: Boolean(data.sent) };
+    } catch {
+      return { ok: false, error: "Gagal terhubung ke server backend." };
+    }
+  };
 
   const serialMap = assign;
-  const ctx: Ctx = { catalog, borrowings, stockLevels, maintenance, handovers, audit, files, serialMap, submit, setStatus, addMaintenance, updateMaintenance, resolveMaintenance, adjustStock, editTotal, addSerial, addHandover, log };
+  const ctx: Ctx = { catalog, borrowings, stockLevels, maintenance, handovers, audit, files, serialMap, submit, setStatus, addMaintenance, updateMaintenance, resolveMaintenance, adjustStock, editTotal, addSerial, addHandover, sendFollowup, log };
 
   return session ? <Dashboard realRole={session.role} userEmail={session.email} onLogout={handleLogout} ctx={ctx} /> : <Login onLogin={handleLogin} />;
 }
