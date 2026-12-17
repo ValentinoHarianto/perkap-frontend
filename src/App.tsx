@@ -25,8 +25,10 @@ type Ctx = {
   handovers: HandoverEntry[];
   audit: AuditEntry[];
   users: UserRecord[];
+  loadingData: boolean;
   files: Record<string, string>;
   serialMap: Record<string, string>;
+  refresh: () => Promise<void>;
   submit: (service: string, purpose: string, file: File, borrowDate: string) => Promise<{ id?: string; error?: string }>;
   setStatus: (id: string, status: string) => Promise<void>;
   openDocument: (id: string) => Promise<void>;
@@ -722,10 +724,10 @@ function AdminConsole({ section, ctx, userEmail }: { section: string; ctx: Ctx; 
 
   if (section === "services") return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Master alat Perkap</h2><p>Konfigurasi total_stock, available_stock, dan ItemStock fisik.</p></div><Button variant="secondary" icon="download" onClick={() => downloadText("master-alat.csv", "alat,total_stock,available_stock\n" + catalog.map((item) => `${item.title},${item.total},${stockLevels[item.title] ?? item.available}`).join("\n"))}>Ekspor stok</Button></div><div className="config-grid">{catalog.map((item) => { const available = stockLevels[item.title] ?? item.available; const statuses = unitStatuses(item, available, maintenance, borrowings, serialMap); return <article className="panel config-card" key={item.title}><div className={`service-icon service-icon--${item.tone}`}><Icon name={item.icon} /></div><div className="config-card__heading"><div><span>{item.category}</span><h3>{item.title}</h3></div><label className="switch" title="Aktifkan alat"><input type="checkbox" defaultChecked /><span /></label></div><div className="stock-config"><div><label>total_stock</label><span><button onClick={() => ctx.editTotal(item.title, -1)}>−</button><strong>{item.total}</strong><button onClick={() => ctx.editTotal(item.title, 1)}>+</button></span></div><div><label>available_stock</label><span><button onClick={() => ctx.adjustStock(item.title, -1)}>−</button><strong>{available}</strong><button onClick={() => ctx.adjustStock(item.title, 1)}>+</button></span></div></div><div className="serial-preview"><div><strong>ItemStock · Nomor seri fisik</strong><Badge tone="gray">{item.serials.length} unit tercatat</Badge></div><p>{item.serials.map((serial) => { const st = statuses[serial] ?? "Tersedia"; return <span className="serial-health" key={serial}><code>{serial}</code><Badge tone={st === "Tersedia" ? "green" : st === "Perawatan" ? "red" : "yellow"}>{st}</Badge></span>; })}</p><Button variant="ghost" icon="plus" onClick={() => { const serial = window.prompt("Nomor seri unit baru (contoh: EPS-006)"); if (serial?.trim()) ctx.addSerial(item.title, serial.trim()); }}>Tambah ItemStock</Button></div></article>; })}</div></>;
 
-  if (section === "audit") return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Log Aktivitas & Audit Trail</h2><p>Pembaruan inventaris, validasi, handover, dan email dengan timestamp dari PostgreSQL.</p></div><Button variant="secondary" icon="download" onClick={() => downloadText("audit-perkap.csv", "timestamp,aktor,aktivitas,modul,target\n" + audit.map((a) => `${a.time},${a.actor},${a.activity},${a.module},${a.target}`).join("\n"))}>Ekspor log</Button></div><section className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Timestamp</th><th>Aktor</th><th>Aktivitas</th><th>Modul</th><th>Target</th><th>Status</th></tr></thead><tbody>{audit.map((row, i) => <tr key={i}><td><b>{row.time}</b></td><td>{row.actor}</td><td>{row.activity}</td><td><Badge tone={row.module === "Email Scheduler" ? "purple" : "gray"}>{row.module}</Badge></td><td><code>{row.target}</code></td><td><Badge tone="green">Berhasil</Badge></td></tr>)}</tbody></table></div>{!audit.length && <div className="empty-state"><Icon name="history" size={30} /><h3>Belum ada aktivitas</h3></div>}</section></>;
+  if (section === "audit") return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Log Aktivitas & Audit Trail</h2><p>Pembaruan inventaris, validasi, handover, dan email dengan timestamp dari PostgreSQL.</p></div><div className="row-actions"><Button variant="secondary" icon="history" onClick={() => void ctx.refresh()} disabled={ctx.loadingData}>{ctx.loadingData ? "Memuat..." : "Muat ulang"}</Button><Button variant="secondary" icon="download" onClick={() => downloadText("audit-perkap.csv", "timestamp,aktor,aktivitas,modul,target\n" + audit.map((a) => `${a.time},${a.actor},${a.activity},${a.module},${a.target}`).join("\n"))}>Ekspor log</Button></div></div><section className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Timestamp</th><th>Aktor</th><th>Aktivitas</th><th>Modul</th><th>Target</th><th>Status</th></tr></thead><tbody>{audit.map((row, i) => <tr key={i}><td><b>{row.time}</b></td><td>{row.actor}</td><td>{row.activity}</td><td><Badge tone={row.module === "Email Scheduler" ? "purple" : "gray"}>{row.module}</Badge></td><td><code>{row.target}</code></td><td><Badge tone="green">Berhasil</Badge></td></tr>)}</tbody></table></div>{!audit.length && <div className="empty-state"><Icon name="history" size={30} /><h3>{ctx.loadingData ? "Memuat log aktivitas..." : "Belum ada aktivitas"}</h3></div>}</section></>;
 
   const visibleUsers = users.filter((user) => user.name.toLowerCase().includes(query.toLowerCase()) || user.email.toLowerCase().includes(query.toLowerCase()));
-  return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Kelola user</h2><p>Kelola akses peminjam, petugas gudang, dan administrator (tersinkron database).</p></div><Button icon="plus" onClick={() => setShowAddUser(true)}>Tambah pengguna</Button></div><section className="panel table-panel"><div className="table-toolbar"><label className="search"><Icon name="search" size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Cari nama atau email..." /></label></div><div className="table-wrap"><table><thead><tr><th>Pengguna</th><th>Email</th><th>Peran</th><th>Fakultas / Unit</th><th>Status</th><th>Tindakan</th></tr></thead><tbody>{visibleUsers.map((user) => <tr key={user.email}><td><div className="person"><span className="avatar avatar--small">{initialsOf(user.name || user.email)}</span><strong>{user.name}</strong></div></td><td>{user.email}</td><td><Badge tone={user.role === "admin" ? "red" : user.role === "staff" ? "purple" : "gray"}>{roleLabels[user.role]}</Badge></td><td>{user.unit}</td><td><Badge tone={user.active ? "green" : "gray"}>{user.active ? "Aktif" : "Nonaktif"}</Badge></td><td><div className="row-actions"><Button variant="secondary" disabled={user.email === userEmail} onClick={() => ctx.toggleUserActive(user.email, !user.active)}>{user.active ? "Nonaktifkan" : "Aktifkan"}</Button><Button variant="danger" disabled={user.email === userEmail} onClick={() => { if (window.confirm(`Hapus pengguna ${user.email}?`)) ctx.deleteUser(user.email); }}>Hapus</Button></div></td></tr>)}</tbody></table></div>{!visibleUsers.length && <div className="empty-state"><Icon name="users" size={30} /><h3>Belum ada data pengguna</h3></div>}</section>{showAddUser && <AddUserModal onClose={() => setShowAddUser(false)} onAdd={ctx.createUser} />}</>;
+  return <><div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Kelola user</h2><p>Kelola akses peminjam, petugas gudang, dan administrator (tersinkron database).</p></div><div className="row-actions"><Button variant="secondary" icon="history" onClick={() => void ctx.refresh()} disabled={ctx.loadingData}>{ctx.loadingData ? "Memuat..." : "Muat ulang"}</Button><Button icon="plus" onClick={() => setShowAddUser(true)}>Tambah pengguna</Button></div></div><section className="panel table-panel"><div className="table-toolbar"><label className="search"><Icon name="search" size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Cari nama atau email..." /></label></div><div className="table-wrap"><table><thead><tr><th>Pengguna</th><th>Email</th><th>Peran</th><th>Fakultas / Unit</th><th>Status</th><th>Tindakan</th></tr></thead><tbody>{visibleUsers.map((user) => <tr key={user.email}><td><div className="person"><span className="avatar avatar--small">{initialsOf(user.name || user.email)}</span><strong>{user.name}</strong></div></td><td>{user.email}</td><td><Badge tone={user.role === "admin" ? "red" : user.role === "staff" ? "purple" : "gray"}>{roleLabels[user.role]}</Badge></td><td>{user.unit}</td><td><Badge tone={user.active ? "green" : "gray"}>{user.active ? "Aktif" : "Nonaktif"}</Badge></td><td><div className="row-actions"><Button variant="secondary" disabled={user.email === userEmail} onClick={() => ctx.toggleUserActive(user.email, !user.active)}>{user.active ? "Nonaktifkan" : "Aktifkan"}</Button><Button variant="danger" disabled={user.email === userEmail} onClick={() => { if (window.confirm(`Hapus pengguna ${user.email}?`)) ctx.deleteUser(user.email); }}>Hapus</Button></div></td></tr>)}</tbody></table></div>{!visibleUsers.length && <div className="empty-state"><Icon name="users" size={30} /><h3>{ctx.loadingData ? "Memuat data pengguna..." : "Belum ada data pengguna"}</h3>{!ctx.loadingData && <p>Pengguna baru akan muncul otomatis setelah login Google pertama kali atau ditambahkan lewat tombol Tambah pengguna.</p>}</div>}</section>{showAddUser && <AddUserModal onClose={() => setShowAddUser(false)} onAdd={ctx.createUser} />}</>;
 }
 
 /* ============================== DASHBOARD ============================== */
@@ -748,7 +750,11 @@ function Dashboard({ realRole, userEmail, onLogout, ctx }: { realRole: Role; use
     admin: [{ id: "users", label: "Kelola User", icon: "users" }, { id: "services", label: "Master Alat Perkap", icon: "settings" }, { id: "audit", label: "Log Aktivitas & Audit Trail", icon: "history" }],
   };
   const titles: Record<string, string> = { catalog: "Katalog Alat", request: "Ajukan Peminjaman", history: "Riwayat Peminjaman", tracking: `Status #${trackId}`, notifications: "Notifikasi", validation: "Validasi Peminjaman", loans: "Peminjaman Aktif & Overdue", scanner: "Scan QR / Handover", maintenance: "Maintenance / Perbaikan", inventory: "Stok Fisik & Seri", reports: "Laporan Perkap", users: "Kelola User", services: "Master Alat Perkap", audit: "Log Aktivitas & Audit Trail" };
-  const navigate = (id: string) => { setActive(id); setMobileOpen(false); };
+  const navigate = (id: string) => {
+    setActive(id);
+    setMobileOpen(false);
+    if (["users", "audit", "validation", "maintenance", "history"].includes(id)) void ctx.refresh();
+  };
 
   const { catalog, borrowings, stockLevels, maintenance, handovers, serialMap } = ctx;
   const mine = borrowings.filter((b) => b.email === userEmail);
@@ -802,6 +808,7 @@ export default function App() {
   const [handovers, setHandovers] = useState<HandoverEntry[]>([]);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [users, setUsers] = useState<UserRecord[]>([]);
+  const [loadingData, setLoadingData] = useState(false);
   const [files, setFiles] = useState<Record<string, string>>({});
   const [assign, setAssign] = useState<Record<string, string>>({});
 
@@ -825,25 +832,39 @@ export default function App() {
 
   const refreshData = async (activeSession = session) => {
     if (!activeSession) return;
-    const headers = { Authorization: `Bearer ${activeSession.token}` };
-    const fetchJson = async (path: string) => {
-      const res = await fetch(`${API}${path}`, { headers });
-      if (res.status === 401) { handleLogout(); return null; }
-      if (!res.ok) return null;
-      return res.json().catch(() => null);
-    };
-    const [svcData, brwData] = await Promise.all([fetchJson("/services"), fetchJson("/borrowings")]);
-    if (Array.isArray(svcData)) setRawServices(svcData);
-    if (Array.isArray(brwData)) setBorrowings(brwData.map(normalizeBorrowing));
-    if (activeSession.role === "staff" || activeSession.role === "admin") {
-      const [mntData, hndData] = await Promise.all([fetchJson("/maintenance"), fetchJson("/handovers")]);
+    setLoadingData(true);
+    try {
+      const headers = { Authorization: `Bearer ${activeSession.token}` };
+      let unauthorized = false;
+      const fetchJson = async (path: string) => {
+        try {
+          const res = await fetch(`${API}${path}`, { headers });
+          if (res.status === 401) { unauthorized = true; return null; }
+          if (!res.ok) return null;
+          return res.json().catch(() => null);
+        } catch {
+          return null;
+        }
+      };
+      const isStaff = activeSession.role === "staff" || activeSession.role === "admin";
+      const isAdmin = activeSession.role === "admin";
+      const [svcData, brwData, mntData, hndData, usrData, audData] = await Promise.all([
+        fetchJson("/services"),
+        fetchJson("/borrowings"),
+        isStaff ? fetchJson("/maintenance") : Promise.resolve(null),
+        isStaff ? fetchJson("/handovers") : Promise.resolve(null),
+        isAdmin ? fetchJson("/users") : Promise.resolve(null),
+        isAdmin ? fetchJson("/audit") : Promise.resolve(null),
+      ]);
+      if (unauthorized) { handleLogout(); return; }
+      if (Array.isArray(svcData)) setRawServices(svcData);
+      if (Array.isArray(brwData)) setBorrowings(brwData.map(normalizeBorrowing));
       if (Array.isArray(mntData)) setMaintenance(mntData);
       if (Array.isArray(hndData)) setHandovers(hndData);
-    }
-    if (activeSession.role === "admin") {
-      const [usrData, audData] = await Promise.all([fetchJson("/users"), fetchJson("/audit")]);
       if (Array.isArray(usrData)) setUsers(usrData.map(normalizeUser));
       if (Array.isArray(audData)) setAudit(audData);
+    } finally {
+      setLoadingData(false);
     }
   };
 
@@ -1071,7 +1092,7 @@ export default function App() {
   };
 
   const serialMap = assign;
-  const ctx: Ctx = { catalog, borrowings, stockLevels, maintenance, handovers, audit, users, files, serialMap, submit, setStatus, openDocument, addMaintenance, updateMaintenance, resolveMaintenance, adjustStock, editTotal, addSerial, addHandover, createUser, toggleUserActive, deleteUser, sendFollowup, log };
+  const ctx: Ctx = { catalog, borrowings, stockLevels, maintenance, handovers, audit, users, loadingData, files, serialMap, refresh: () => refreshData(), submit, setStatus, openDocument, addMaintenance, updateMaintenance, resolveMaintenance, adjustStock, editTotal, addSerial, addHandover, createUser, toggleUserActive, deleteUser, sendFollowup, log };
 
   return session ? <Dashboard realRole={session.role} userEmail={session.email} onLogout={handleLogout} ctx={ctx} /> : <Login onLogin={handleLogin} />;
 }
