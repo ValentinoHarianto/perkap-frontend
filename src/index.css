@@ -774,6 +774,85 @@ code { font-size: 10px; background: #f3f1f4; padding: 3px 5px; border-radius: 4p
   cursor: pointer;
 }
 
+/* Upgrades: real QR image, camera viewfinder video, split toolbars, preset chips, toast stack & confirm modal */
+.qr-code--real {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  background: #fff;
+}
+.qr-code--real img { width: 100%; height: 100%; object-fit: contain; display: block; border-radius: 6px; }
+.scanner-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: inherit;
+}
+.scanner-err {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(217, 45, 32, 0.2);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.table-toolbar--split {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+}
+.table-toolbar--split .search { flex: 1 1 240px; }
+.preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.confirm-modal { max-width: 460px; }
+.confirm-modal__msg { margin: 0; color: var(--ink); font-size: 14px; line-height: 1.6; }
+.toast-stack {
+  position: fixed;
+  top: 18px;
+  right: 18px;
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: min(380px, calc(100vw - 28px));
+}
+.toast {
+  display: grid;
+  grid-template-columns: 20px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: #24192b;
+  color: #fff;
+  box-shadow: 0 14px 36px rgba(24, 10, 32, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.toast--success { background: #14452f; border-color: rgba(74, 222, 128, 0.35); }
+.toast--error { background: #7a1c1c; border-color: rgba(248, 113, 113, 0.4); }
+.toast button {
+  background: none;
+  border: none;
+  color: rgba(255, 255, 255, 0.78);
+  cursor: pointer;
+  padding: 2px;
+  display: inline-flex;
+}
+.toast button:hover { color: #fff; }
+
 @media print {
   .sidebar, .topbar, .role-switcher, .mobile-overlay, .sync-toast, .btn { display: none !important; }
   .app-shell { display: block; }

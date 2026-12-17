@@ -1,4 +1,6 @@
-import { FormEvent, ReactNode, useEffect, useMemo, useState } from "react";
+import { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import QRCodeLib from "qrcode";
+import jsQR from "jsqr";
 
 /* ============================== TYPES ============================== */
 type Role = "student" | "staff" | "admin";
@@ -9,12 +11,16 @@ type IconName =
   | "plus" | "printer" | "scan" | "search" | "settings" | "shield" | "upload" | "users";
 
 type Service = { id?: number; title: string; category: string; icon: IconName; desc: string; total: number; available: number; time: string; tone: string; serials: string[] };
-type Borrowing = { id: string; email: string; service: string; borrowDate?: string; purpose?: string; file?: string; serial?: string; status: string; submittedAt?: string };
+type Borrowing = { id: string; email: string; service: string; borrowDate?: string; purpose?: string; file?: string; serial?: string; status: string; submittedAt?: string; rejectionReason?: string };
 type MaintenanceItem = { serial: string; item: string; issue: string; photo: string; photoId?: string; reportedAt: string; status: "In Maintenance" | "Inspection"; loanId?: string };
 type HandoverEntry = { time: string; id: string; unit: string; activity: string; condition: string; photo: string; photoId?: string };
 type AuditEntry = { time: string; actor: string; activity: string; module: string; target: string };
 type UserRecord = { email: string; name: string; role: Role; unit: string; active: boolean };
 type ServicePayload = { title: string; category: string; desc: string; time: string; total?: number; prefix?: string; icon: IconName; tone: string };
+type ToastTone = "success" | "error" | "info";
+type ToastItem = { id: number; message: string; tone: ToastTone };
+type ConfirmSpec = { title: string; message: string; confirmLabel?: string; danger?: boolean; onConfirm: () => Promise<void> | void };
+type PromptSpec = { title: string; label: string; placeholder: string; confirmLabel?: string; onSubmit: (value: string) => Promise<void> | void };
 type PhysicalUnitStatus = "Tersedia" | "Direservasi" | "Dipinjam" | "Perawatan";
 type NavItem = { id: string; label: string; icon: IconName };
 
@@ -30,8 +36,12 @@ type Ctx = {
   files: Record<string, string>;
   serialMap: Record<string, string>;
   refresh: () => Promise<void>;
+  notify: (message: string, tone?: ToastTone) => void;
+  askConfirm: (spec: ConfirmSpec) => void;
+  askPrompt: (spec: PromptSpec) => void;
   submit: (service: string, purpose: string, file: File, borrowDate: string) => Promise<{ id?: string; error?: string }>;
-  setStatus: (id: string, status: string) => Promise<void>;
+  setStatus: (id: string, status: string, reason?: string) => Promise<void>;
+  cancelBorrowing: (id: string) => Promise<void>;
   openDocument: (id: string) => Promise<void>;
   uploadPhoto: (file: File) => Promise<{ ok: boolean; id?: string; filename?: string; error?: string }>;
   loadPhotoUrl: (photoId: string) => Promise<string | null>;
@@ -183,6 +193,7 @@ function normalizeBorrowing(raw: any): Borrowing {
     serial: raw?.serial ?? undefined,
     status: raw?.status ?? "Menunggu Verifikasi",
     submittedAt: raw?.submittedAt ?? raw?.submitted_at ?? undefined,
+    rejectionReason: raw?.rejectionReason ?? raw?.rejection_reason ?? undefined,
   };
 }
 
@@ -197,9 +208,9 @@ function normalizeUser(raw: any): UserRecord {
   };
 }
 
-const CLOSED = ["Ditolak", "Dikembalikan"];
+const CLOSED = ["Ditolak", "Dikembalikan", "Dibatalkan"];
 const isOpen = (s: string) => !CLOSED.includes(s);
-const isPending = (s: string) => !["Disetujui", "Ditolak", "Dipinjam", "Dikembalikan", "In Maintenance"].includes(s);
+const isPending = (s: string) => !["Disetujui", "Ditolak", "Dipinjam", "Dikembalikan", "In Maintenance", "Dibatalkan"].includes(s);
 
 function statusMeta(s: string): { label: string; tone: "yellow" | "green" | "blue" | "red" | "gray" } {
   if (s === "Disetujui") return { label: "Disetujui Petugas", tone: "green" };
@@ -207,6 +218,7 @@ function statusMeta(s: string): { label: string; tone: "yellow" | "green" | "blu
   if (s === "Dikembalikan") return { label: "Selesai", tone: "gray" };
   if (s === "In Maintenance") return { label: "Unit Dalam Perbaikan", tone: "red" };
   if (s === "Ditolak") return { label: "Ditolak", tone: "red" };
+  if (s === "Dibatalkan") return { label: "Dibatalkan", tone: "gray" };
   return { label: "Menunggu Verifikasi", tone: "yellow" };
 }
 
@@ -303,12 +315,92 @@ function Metric({ label, value, detail, icon, tone }: { label: string; value: st
   return <article className="metric"><div className={`metric__icon metric__icon--${tone}`}><Icon name={icon} /></div><div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div></article>;
 }
 
-const qrPattern = "11111110100111111111010000101010100001011011101000101110110111010111010111011011101010101110110100010101010001011111110101011111111000000010100000000010101110111101010110111001010110011101010111101011101010101001010111011011101101110100010100100010100001011111110110111111111010000101000100001011011101011101110110111010100101011101011101110101111010111011010001010011010001011111110101101111111";
+async function downloadQrPng(label: string) {
+  try {
+    const dataUrl = await QRCodeLib.toDataURL(label, { width: 512, margin: 2, color: { dark: "#24212a", light: "#ffffff" } });
+    const link = document.createElement("a");
+    link.href = dataUrl;
+    link.download = `QR-${label}.png`;
+    link.click();
+  } catch {
+    downloadText(`QR-${label}.txt`, `QR TICKET\n${label}`);
+  }
+}
+
 function QRCode({ label }: { label: string }) {
-  // pola unik per ID agar setiap tiket tampak berbeda
-  const seed = label.split("").reduce((a, c) => a + c.charCodeAt(0), 0) % 97;
-  const cells = qrPattern.padEnd(441 + 97, qrPattern).slice(seed, seed + 441).split("");
-  return <div className="qr-code" role="img" aria-label={`QR tiket ${label}`}>{cells.map((cell, index) => <i key={index} className={cell === "1" ? "filled" : ""} />)}</div>;
+  const [src, setSrc] = useState("");
+  useEffect(() => {
+    let mounted = true;
+    QRCodeLib.toDataURL(label, { width: 220, margin: 1, errorCorrectionLevel: "M", color: { dark: "#24212a", light: "#ffffff" } })
+      .then((url) => { if (mounted) setSrc(url); })
+      .catch(() => {});
+    return () => { mounted = false; };
+  }, [label]);
+  return <div className="qr-code qr-code--real" role="img" aria-label={`QR tiket ${label}`}>{src ? <img src={src} alt={`QR Code ${label}`} /> : <span>Membuat QR…</span>}</div>;
+}
+
+function ToastStack({ items, onClose }: { items: ToastItem[]; onClose: (id: number) => void }) {
+  if (!items.length) return null;
+  return <div className="toast-stack" role="region" aria-live="polite" aria-label="Notifikasi sistem">
+    {items.map((t) => <div key={t.id} className={`toast toast--${t.tone}`}>
+      <Icon name={t.tone === "error" ? "close" : t.tone === "success" ? "check" : "bell"} size={18} />
+      <span>{t.message}</span>
+      <button type="button" onClick={() => onClose(t.id)} aria-label="Tutup notifikasi"><Icon name="close" size={15} /></button>
+    </div>)}
+  </div>;
+}
+
+function ConfirmModal({ spec, onClose }: { spec: ConfirmSpec; onClose: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    try { await spec.onConfirm(); } finally { setBusy(false); onClose(); }
+  };
+  return <div className="modal-backdrop" role="presentation"><section className="modal confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div className="modal__head"><div className="modal__icon"><Icon name={spec.danger ? "shield" : "check"} /></div><div><h2 id="confirm-title">{spec.title}</h2><p>Konfirmasi tindakan sebelum melanjutkan.</p></div><button type="button" className="icon-btn" onClick={onClose} disabled={busy} aria-label="Tutup"><Icon name="close" /></button></div>
+    <div className="modal__body"><p className="confirm-modal__msg">{spec.message}</p></div>
+    <div className="modal__foot"><Button variant="secondary" onClick={onClose} disabled={busy}>Batal</Button><Button variant={spec.danger ? "danger" : "primary"} onClick={() => void run()} disabled={busy}>{busy ? "Memproses..." : spec.confirmLabel || "Lanjutkan"}</Button></div>
+  </section></div>;
+}
+
+function PromptModal({ spec, onClose }: { spec: PromptSpec; onClose: () => void }) {
+  const [val, setVal] = useState("");
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!val.trim()) return;
+    setBusy(true);
+    try { await spec.onSubmit(val.trim()); } finally { setBusy(false); onClose(); }
+  };
+  return <div className="modal-backdrop" role="presentation"><form className="modal confirm-modal" role="dialog" aria-modal="true" aria-labelledby="prompt-title" onSubmit={submit}>
+    <div className="modal__head"><div className="modal__icon"><Icon name="plus" /></div><div><h2 id="prompt-title">{spec.title}</h2><p>Masukkan nilai yang ingin ditambahkan.</p></div><button type="button" className="icon-btn" onClick={onClose} disabled={busy} aria-label="Tutup"><Icon name="close" /></button></div>
+    <div className="modal__body"><Field label={spec.label} placeholder={spec.placeholder} value={val} onChange={setVal} /></div>
+    <div className="modal__foot"><Button variant="secondary" onClick={onClose} disabled={busy}>Batal</Button><Button type="submit" icon="check" disabled={busy || !val.trim()}>{busy ? "Menyimpan..." : spec.confirmLabel || "Simpan"}</Button></div>
+  </form></div>;
+}
+
+function RejectModal({ borrowing, onClose, onConfirm }: { borrowing: Borrowing; onClose: () => void; onConfirm: (reason: string) => Promise<void> }) {
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const presets = [
+    "Surat permohonan belum lengkap / belum ditandatangani",
+    "Jadwal bentrok dengan kegiatan resmi kampus",
+    "Unit sedang dalam pemeriksaan teknis / perawatan",
+  ];
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!reason.trim()) return;
+    setBusy(true);
+    try { await onConfirm(reason.trim()); } finally { setBusy(false); onClose(); }
+  };
+  return <div className="modal-backdrop" role="presentation"><form className="modal" role="dialog" aria-modal="true" aria-labelledby="reject-title" onSubmit={submit}>
+    <div className="modal__head"><div className="modal__icon"><Icon name="close" /></div><div><h2 id="reject-title">Tolak Pengajuan #{borrowing.id}</h2><p>{borrowing.email} · {borrowing.service}</p></div><button type="button" className="icon-btn" onClick={onClose} disabled={busy} aria-label="Tutup"><Icon name="close" /></button></div>
+    <div className="modal__body">
+      <div className="preset-chips">{presets.map((p) => <button type="button" key={p} className="chip-btn" onClick={() => setReason(p)}>{p}</button>)}</div>
+      <label className="field"><span>Alasan penolakan (tampil ke mahasiswa & dikirim via email)</span><textarea placeholder="Tuliskan alasan penolakan agar peminjam dapat memperbaiki pengajuannya" value={reason} onChange={(e) => setReason(e.target.value)} /></label>
+    </div>
+    <div className="modal__foot"><Button variant="secondary" onClick={onClose} disabled={busy}>Batal</Button><Button type="submit" variant="danger" icon="close" disabled={busy || reason.trim().length < 3}>{busy ? "Menolak..." : "Konfirmasi Penolakan"}</Button></div>
+  </form></div>;
 }
 
 function LiveCountdown({ target, label }: { target: Date | null; label: string }) {
@@ -525,71 +617,108 @@ function StudentRequestForm({ service, catalog, borrowings, mine, onBack, onSubm
   </>;
 }
 
-function StudentTracking({ b, svc, serial, onOpenPdf, onBack }: { b: Borrowing; svc: Service; serial: string; onOpenPdf: (id: string) => void; onBack: () => void }) {
+function StudentTracking({ b, svc, serial, onOpenPdf, onCancel, onBack }: { b: Borrowing; svc: Service; serial: string; onOpenPdf: (id: string) => void; onCancel: (b: Borrowing) => void; onBack: () => void }) {
   const meta = statusMeta(b.status);
   const approved = ["Disetujui", "Dipinjam", "Dikembalikan", "In Maintenance"].includes(b.status);
   const borrowed = ["Dipinjam", "Dikembalikan", "In Maintenance"].includes(b.status);
   const finished = ["Dikembalikan", "In Maintenance"].includes(b.status);
   const rejected = b.status === "Ditolak";
+  const canceled = b.status === "Dibatalkan";
+  const pending = isPending(b.status);
   const due = dueDateOf(b, [svc]);
   const steps = [
     { name: "Diajukan", date: b.submittedAt ?? "Baru saja", done: true },
-    rejected ? { name: "Ditolak", date: "Ditolak petugas", done: true } : { name: "Disetujui", date: approved ? "Disetujui petugas" : "Menunggu petugas", done: approved, active: !approved },
+    canceled ? { name: "Dibatalkan", date: "Dibatalkan peminjam", done: true }
+      : rejected ? { name: "Ditolak", date: "Ditolak petugas", done: true }
+      : { name: "Disetujui", date: approved ? "Disetujui petugas" : "Menunggu petugas", done: approved, active: !approved },
     { name: "Dipinjam", date: borrowed ? "Sudah diserahkan" : approved ? "Siap untuk handover" : "Belum tersedia", done: borrowed, active: approved && !borrowed },
     { name: "Selesai", date: finished ? "Unit kembali" : "Belum tersedia", done: finished, active: borrowed && !finished },
   ];
-  const banner = rejected ? ["Pengajuan ditolak", "Petugas menolak permohonan ini. Hubungi Perkap untuk informasi lebih lanjut."]
+  const banner = canceled ? ["Pengajuan dibatalkan", "Anda membatalkan permohonan ini. Stok unit sudah dikembalikan ke katalog."]
+    : rejected ? ["Pengajuan ditolak", "Petugas menolak permohonan ini. Periksa alasan penolakan di bawah atau hubungi Perkap."]
     : b.status === "Disetujui" ? ["Pengajuan disetujui dan siap dialokasikan", `${svc.title} dialokasikan (${serial}). Bawa KTM saat mengambil unit di Gudang Perkap.`]
     : b.status === "Dipinjam" ? ["Unit sedang Anda pinjam", `Kembalikan sebelum ${fmtDate(due)} ke Gudang Perkap.`]
     : b.status === "Dikembalikan" ? ["Peminjaman selesai", "Unit sudah dikembalikan. Terima kasih."]
     : b.status === "In Maintenance" ? ["Unit dikembalikan dan dalam perbaikan", "Petugas mencatat kerusakan saat pengembalian."]
     : ["Pengajuan berhasil disinkronkan", "Petugas Perkap telah menerima data dan Surat Permohonan Anda."];
   return <>
-    <div className="backline"><button onClick={onBack}><Icon name="arrow" size={17} /> Kembali ke riwayat</button><Badge tone="gray">#{b.id}</Badge></div>
-    <section className={`status-banner ${meta.tone === "green" || meta.tone === "blue" ? "status-banner--live" : ""}`}><div className="status-banner__icon"><Icon name={meta.tone === "yellow" ? "clock" : "check"} size={28} /></div><div><Badge tone={meta.tone}>{meta.label.toUpperCase()}</Badge><h2>{banner[0]}</h2><p>{banner[1]}</p></div><Button variant="secondary" icon="mail" onClick={() => { window.location.href = `mailto:perkap@unika.ac.id?subject=${encodeURIComponent(b.id)}`; }}>Hubungi Perkap</Button></section>
+    <div className="backline"><button onClick={onBack}><Icon name="arrow" size={17} /> Kembali ke riwayat</button><div className="row-actions">{pending && <Button variant="danger" icon="close" onClick={() => onCancel(b)}>Batalkan Pengajuan</Button>}<Badge tone="gray">#{b.id}</Badge></div></div>
+    <section className={`status-banner ${meta.tone === "green" || meta.tone === "blue" ? "status-banner--live" : ""}`}><div className="status-banner__icon"><Icon name={meta.tone === "yellow" ? "clock" : rejected || canceled ? "close" : "check"} size={28} /></div><div><Badge tone={meta.tone}>{meta.label.toUpperCase()}</Badge><h2>{banner[0]}</h2><p>{banner[1]}</p></div><Button variant="secondary" icon="mail" onClick={() => { window.location.href = `mailto:perkap@unika.ac.id?subject=${encodeURIComponent(b.id)}`; }}>Hubungi Perkap</Button></section>
+    {rejected && b.rejectionReason && <div className="security-note security-note--danger" style={{ marginBottom: 18 }}><Icon name="close" size={18} /><div><strong>Alasan Penolakan Petugas</strong><span>{b.rejectionReason}</span></div></div>}
     <section className="panel progress-panel"><div className="panel__title"><div><h2>Status peminjaman</h2><p>Diajukan {b.submittedAt ?? "-"}</p></div></div><div className="steps">{steps.map((step: any, index) => <div className={`step ${step.done ? "done" : ""} ${step.active ? "active" : ""}`} key={step.name}><div className="step__line" /><div className="step__dot">{step.done ? <Icon name="check" size={16} /> : index + 1}</div><strong>{step.name}</strong><span>{step.date}</span></div>)}</div></section>
     <div className="detail-grid"><section className="panel"><div className="panel__title"><div><h2>Detail alat fisik</h2><p>Unit yang dialokasikan untuk Anda</p></div><Icon name="box" /></div><dl className="detail-list"><div><dt>Nama alat</dt><dd>{svc.title}</dd></div><div><dt>Serial</dt><dd><code>{serial}</code></dd></div><div><dt>Tanggal pinjam</dt><dd>{fmtDate(parseISO(b.borrowDate))}</dd></div><div><dt>Tanggal kembali</dt><dd>{fmtDate(due)}</dd></div><div><dt>Keperluan</dt><dd>{b.purpose || "-"}</dd></div><div><dt>Lokasi ambil</dt><dd>Gudang Perkap</dd></div></dl></section>
     <section className="panel"><div className="panel__title"><div><h2>Surat permohonan</h2><p>Dokumen PDF pengajuan</p></div><Badge tone="green">Terkirim</Badge></div><div className="file-item"><div className="file-icon"><Icon name="document" /></div><div><strong>{b.file || "Surat Permohonan.pdf"}</strong><span>PDF</span></div></div><div className="document-actions"><Button variant="secondary" icon="document" onClick={() => onOpenPdf(b.id)}>Lihat dokumen</Button><Button icon="download" onClick={() => downloadText(`${b.id}.txt`, `Bukti peminjaman ${b.id} · ${svc.title} · Serial ${serial} · Status ${meta.label}`)}>Unduh bukti</Button></div></section></div>
-    <section className="qr-ticket"><div className="qr-ticket__copy"><Badge tone="yellow">TIKET DIGITAL</Badge><h2>QR Peminjaman #{b.id}</h2><p>Tunjukkan kode ini kepada Petugas Perkap saat pengambilan dan pengembalian unit. QR terhubung ke serial <code>{serial}</code>.</p><div className="qr-ticket__meta"><span><Icon name="users" size={16} /> {b.email}</span><span><Icon name="box" size={16} /> {svc.title}</span><span><Icon name="calendar" size={16} /> {fmtDate(parseISO(b.borrowDate))}</span></div><Button variant="secondary" icon="download" onClick={() => downloadText(`QR-${b.id}.txt`, `QR TICKET\n${b.id}\nSerial: ${serial}\nPeminjam: ${b.email}`)}>Unduh Tiket QR</Button></div><div className="qr-ticket__visual"><QRCode label={b.id} /><strong>{b.id}</strong><span>Valid untuk 1 transaksi</span></div></section>
+    <section className="qr-ticket"><div className="qr-ticket__copy"><Badge tone="yellow">TIKET DIGITAL · QR ASLI</Badge><h2>QR Peminjaman #{b.id}</h2><p>Tunjukkan kode QR ini kepada Petugas Perkap untuk dipindai langsung lewat kamera saat pengambilan dan pengembalian unit. Terhubung ke serial <code>{serial}</code>.</p><div className="qr-ticket__meta"><span><Icon name="users" size={16} /> {b.email}</span><span><Icon name="box" size={16} /> {svc.title}</span><span><Icon name="calendar" size={16} /> {fmtDate(parseISO(b.borrowDate))}</span></div><Button variant="secondary" icon="download" onClick={() => void downloadQrPng(b.id)}>Unduh Gambar QR (.png)</Button></div><div className="qr-ticket__visual"><QRCode label={b.id} /><strong>{b.id}</strong><span>Siap dipindai kamera Perkap</span></div></section>
   </>;
 }
 
 function StudentHistory({ mine, catalog, serialMap, onView }: { mine: Borrowing[]; catalog: Service[]; serialMap: Record<string, string>; onView: (id: string) => void }) {
-  const rows = [...mine].reverse();
-  const featured = rows[0];
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState("Semua");
+  const allRows = [...mine].reverse();
+  const rows = allRows.filter((b) => {
+    const q = query.trim().toLowerCase();
+    const matchText = !q || b.id.toLowerCase().includes(q) || b.service.toLowerCase().includes(q) || (serialMap[b.id] ?? "").toLowerCase().includes(q);
+    if (!matchText) return false;
+    if (filter === "Aktif") return isOpen(b.status);
+    if (filter === "Menunggu") return isPending(b.status);
+    if (filter === "Dipinjam") return b.status === "Dipinjam";
+    if (filter === "Selesai") return CLOSED.includes(b.status);
+    return true;
+  });
+  const featured = allRows.find((b) => isOpen(b.status)) ?? allRows[0];
   const count = (fn: (s: string) => boolean) => String(mine.filter((b) => fn(b.status)).length);
   return <>
     <div className="section-head admin-head"><div><h2>Riwayat Peminjaman</h2><p>Daftar pengajuan peminjaman alat Anda yang tersinkron dengan database.</p></div><Badge tone="green"><i className="live-dot" /> Database Connected</Badge></div>
     <section className="live-pjm-summary"><div><span>Pengajuan aktif</span><strong>{count(isOpen)}</strong></div><div><span>Menunggu verifikasi</span><strong>{count(isPending)}</strong></div><div><span>Sedang dipinjam</span><strong>{count((s) => s === "Dipinjam")}</strong></div><div><span>Total pengajuan</span><strong>{mine.length}</strong></div></section>
-    <section className="panel table-panel live-pjm-table"><div className="panel__title"><div><h2>Real-Time PJM History</h2><p>Status berubah otomatis saat petugas memvalidasi atau memindai QR.</p></div><Badge tone="purple">PJM Sync</Badge></div><div className="table-wrap"><table><thead><tr><th>ID / Item</th><th>Tanggal Pinjam</th><th>Status</th><th>Countdown</th><th>QR Ticket</th><th>Detail</th></tr></thead><tbody>
-      {rows.map((b) => { const m = statusMeta(b.status); const due = dueDateOf(b, catalog); const start = parseISO(b.borrowDate); return <tr key={b.id}><td><strong>{b.id}</strong><small className="block">{b.service}{serialMap[b.id] ? ` · ${serialMap[b.id]}` : ""}</small></td><td>{fmtDate(start)}</td><td><StatusBadge tone={m.tone}>{m.label}</StatusBadge></td><td>{b.status === "Dipinjam" ? <LiveCountdown target={due} label="menuju jatuh tempo" /> : b.status === "Disetujui" ? <LiveCountdown target={start} label="menuju handover" /> : <small className="block">-</small>}</td><td><Button variant="secondary" icon="scan" onClick={() => onView(b.id)}>Buka QR Ticket</Button></td><td><Button variant="ghost" onClick={() => onView(b.id)}>Lihat tracking <Icon name="arrow" size={14} /></Button></td></tr>; })}
-    </tbody></table></div>{!rows.length && <div className="empty-state"><Icon name="history" size={30} /><h3>Belum ada pengajuan</h3><p>Pengajuan Anda akan muncul di sini.</p></div>}</section>
-    {featured && <section className="live-pjm-qr"><div className="live-pjm-qr__copy"><StatusBadge tone={statusMeta(featured.status).tone}>{statusMeta(featured.status).label}</StatusBadge><span>DIGITAL QR CODE TICKET</span><h2>{featured.id}</h2><p>Gunakan tiket ini untuk proses check-out dan check-in di Gudang Perkap. Status QR tersinkron langsung dengan portal Petugas.</p><dl><div><dt>Peminjam</dt><dd>{featured.email}</dd></div><div><dt>Alat</dt><dd>{featured.service}</dd></div><div><dt>Validitas</dt><dd>Satu transaksi aktif</dd></div></dl><div className="document-actions"><Button variant="secondary" icon="download" onClick={() => downloadText(`QR-${featured.id}.txt`, `QR TICKET\n${featured.id}\n${featured.service}`)}>Unduh QR Ticket</Button><Button icon="arrow" onClick={() => onView(featured.id)}>Buka Detail Tracking</Button></div></div><div className="live-pjm-qr__visual"><QRCode label={featured.id} /><strong>SCAN AT PERKAP DESK</strong><small>Token tersinkron real-time</small></div></section>}
+    <section className="panel table-panel live-pjm-table"><div className="panel__title"><div><h2>Real-Time PJM History</h2><p>Status berubah otomatis saat petugas memvalidasi atau memindai QR.</p></div><Badge tone="purple">PJM Sync</Badge></div>
+      <div className="table-toolbar table-toolbar--split"><label className="search"><Icon name="search" size={17} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Cari ID tiket, nama alat, atau serial..." /></label><div className="filter-pills">{["Semua", "Aktif", "Menunggu", "Dipinjam", "Selesai"].map((f) => <button key={f} className={filter === f ? "active" : ""} onClick={() => setFilter(f)}>{f}</button>)}</div></div>
+      <div className="table-wrap"><table><thead><tr><th>ID / Item</th><th>Tanggal Pinjam</th><th>Status</th><th>Countdown</th><th>QR Ticket</th><th>Detail</th></tr></thead><tbody>
+      {rows.map((b) => { const m = statusMeta(b.status); const due = dueDateOf(b, catalog); const start = parseISO(b.borrowDate); return <tr key={b.id}><td><strong>{b.id}</strong><small className="block">{b.service}{serialMap[b.id] ? ` · ${serialMap[b.id]}` : ""}</small>{b.status === "Ditolak" && b.rejectionReason && <small className="block danger-text">Alasan: {b.rejectionReason}</small>}</td><td>{fmtDate(start)}</td><td><StatusBadge tone={m.tone}>{m.label}</StatusBadge></td><td>{b.status === "Dipinjam" ? <LiveCountdown target={due} label="menuju jatuh tempo" /> : b.status === "Disetujui" ? <LiveCountdown target={start} label="menuju handover" /> : <small className="block">-</small>}</td><td><Button variant="secondary" icon="scan" onClick={() => onView(b.id)}>Buka QR Ticket</Button></td><td><Button variant="ghost" onClick={() => onView(b.id)}>Lihat tracking <Icon name="arrow" size={14} /></Button></td></tr>; })}
+    </tbody></table></div>{!rows.length && <div className="empty-state"><Icon name="history" size={30} /><h3>{mine.length ? "Tidak ada data yang cocok" : "Belum ada pengajuan"}</h3><p>{mine.length ? "Coba ubah kata kunci atau filter status." : "Pengajuan Anda akan muncul di sini."}</p></div>}</section>
+    {featured && <section className="live-pjm-qr"><div className="live-pjm-qr__copy"><StatusBadge tone={statusMeta(featured.status).tone}>{statusMeta(featured.status).label}</StatusBadge><span>DIGITAL QR CODE TICKET</span><h2>{featured.id}</h2><p>Tunjukkan QR ini untuk dipindai kamera petugas saat check-out dan check-in di Gudang Perkap.</p><dl><div><dt>Peminjam</dt><dd>{featured.email}</dd></div><div><dt>Alat</dt><dd>{featured.service}</dd></div><div><dt>Validitas</dt><dd>Satu transaksi aktif</dd></div></dl><div className="document-actions"><Button variant="secondary" icon="download" onClick={() => void downloadQrPng(featured.id)}>Unduh QR (.png)</Button><Button icon="arrow" onClick={() => onView(featured.id)}>Buka Detail Tracking</Button></div></div><div className="live-pjm-qr__visual"><QRCode label={featured.id} /><strong>SCAN AT PERKAP DESK</strong><small>QR standar · dapat dipindai kamera</small></div></section>}
   </>;
 }
 
 function StudentNotifications({ mine }: { mine: Borrowing[] }) {
   const [read, setRead] = useState<string[]>([]);
   const notes = [...mine].reverse().slice(0, 10).map((b) => {
-    const titles: Record<string, string> = { Disetujui: "Pengajuan disetujui", Ditolak: "Pengajuan ditolak", Dipinjam: "Unit diserahkan", Dikembalikan: "Pengembalian selesai", "In Maintenance": "Unit dikembalikan, dalam perbaikan" };
-    return { id: `${b.id}-${b.status}`, title: titles[b.status] ?? "Pengajuan menunggu verifikasi", detail: `${b.id} · ${b.service}`, time: b.submittedAt ?? "" };
+    const titles: Record<string, string> = { Disetujui: "Pengajuan disetujui", Ditolak: "Pengajuan ditolak", Dibatalkan: "Pengajuan dibatalkan", Dipinjam: "Unit diserahkan", Dikembalikan: "Pengembalian selesai", "In Maintenance": "Unit dikembalikan, dalam perbaikan" };
+    return { id: `${b.id}-${b.status}`, title: titles[b.status] ?? "Pengajuan menunggu verifikasi", detail: `${b.id} · ${b.service}${b.status === "Ditolak" && b.rejectionReason ? ` — ${b.rejectionReason}` : ""}`, time: b.submittedAt ?? "" };
   });
   return <><div className="section-head admin-head"><div><h2>Notifikasi</h2><p>Pembaruan alokasi, pengambilan, dan pengembalian alat.</p></div><Button variant="secondary" icon="check" onClick={() => setRead(notes.map((n) => n.id))}>Tandai semua dibaca</Button></div>
     <section className="panel notification-list">{notes.length ? notes.map((note) => <button key={note.id} className={read.includes(note.id) ? "read" : ""} onClick={() => setRead((c) => [...new Set([...c, note.id])])}><span className="notification-list__icon"><Icon name="bell" /></span><span><strong>{note.title}</strong><small>{note.detail}</small></span><time>{note.time}</time>{!read.includes(note.id) && <i />}</button>) : <div style={{ padding: "2rem", textAlign: "center", color: "#666" }}>Tidak ada notifikasi baru.</div>}</section></>;
 }
 
 /* ============================== STAFF ============================== */
-function StaffValidation({ borrowings, onOpenPdf, onUpdateStatus }: { borrowings: Borrowing[]; onOpenPdf: (id: string) => void; onUpdateStatus: (id: string, status: string) => void }) {
+function StaffValidation({ borrowings, onOpenPdf, onUpdateStatus }: { borrowings: Borrowing[]; onOpenPdf: (id: string) => void; onUpdateStatus: (id: string, status: string, reason?: string) => Promise<void> }) {
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState("Semua");
+  const [rejectTarget, setRejectTarget] = useState<Borrowing | null>(null);
   const pending = borrowings.filter((b) => isPending(b.status));
   const latest = pending[pending.length - 1];
-  const rows = [...borrowings].sort((a, b) => Number(isPending(b.status)) - Number(isPending(a.status)));
+  const sorted = [...borrowings].sort((a, b) => Number(isPending(b.status)) - Number(isPending(a.status)));
+  const rows = sorted.filter((b) => {
+    const q = query.trim().toLowerCase();
+    const matchText = !q || b.email.toLowerCase().includes(q) || b.id.toLowerCase().includes(q) || b.service.toLowerCase().includes(q) || (b.purpose ?? "").toLowerCase().includes(q);
+    if (!matchText) return false;
+    if (filter === "Menunggu") return isPending(b.status);
+    if (filter === "Disetujui") return b.status === "Disetujui";
+    if (filter === "Dipinjam") return b.status === "Dipinjam";
+    if (filter === "Selesai") return b.status === "Dikembalikan";
+    if (filter === "Ditolak/Batal") return b.status === "Ditolak" || b.status === "Dibatalkan";
+    return true;
+  });
   return <>
-    <div className="welcome"><div><h2>Validasi pengajuan baru</h2><p>Tinjau dokumen PDF, lalu setujui atau tolak permohonan peminjaman dari mahasiswa.</p></div><Button icon="download" variant="secondary" onClick={() => downloadText("ringkasan-validasi-perkap.txt", `Ringkasan pengajuan Perkap: ${borrowings.length} pengajuan, ${pending.length} menunggu\n` + borrowings.map((b) => `${b.id},${b.email},${b.service},${b.borrowDate ?? "-"},${b.status}`).join("\n"))}>Unduh ringkasan</Button></div>
+    <div className="welcome"><div><h2>Validasi pengajuan baru</h2><p>Tinjau dokumen PDF, lalu setujui atau tolak (dengan alasan) permohonan peminjaman dari mahasiswa.</p></div><Button icon="download" variant="secondary" onClick={() => downloadText("ringkasan-validasi-perkap.txt", `Ringkasan pengajuan Perkap: ${borrowings.length} pengajuan, ${pending.length} menunggu\n` + borrowings.map((b) => `${b.id},${b.email},${b.service},${b.borrowDate ?? "-"},${b.status}`).join("\n"))}>Unduh ringkasan</Button></div>
     {latest && <section className="live-feed"><div className="live-feed__pulse" /><div><Badge tone="green">LIVE FEED</Badge><h3>Pengajuan baru dari Portal Mahasiswa</h3><p><b>{latest.email}</b> mengajukan <b>{latest.service}</b> · {latest.submittedAt ?? "baru saja"}.</p></div><Icon name="arrow" /></section>}
     <div className="metrics"><Metric label="Pengajuan masuk" value={String(borrowings.length)} detail="Semua data database" icon="document" tone="purple" /><Metric label="Pending review" value={String(pending.length)} detail="Perlu keputusan" icon="clock" tone="gold" /><Metric label="Disetujui" value={String(borrowings.filter((b) => b.status === "Disetujui").length)} detail="Siap alokasi unit" icon="check" tone="green" /></div>
-    <section className="panel table-panel incoming-only"><div className="panel__title"><div><h2>New Incoming Requests / Pending Validation</h2><p>Validasi pengajuan dan dokumen PDF.</p></div><Badge tone="purple">{pending.length} pending</Badge></div><div className="table-wrap"><table><thead><tr><th>Peminjam</th><th>Alat</th><th>Tanggal</th><th>Dokumen PDF</th><th>Status</th><th>Aksi</th></tr></thead><tbody>
-      {rows.map((b) => { const m = statusMeta(b.status); const decidable = isPending(b.status); return <tr key={b.id} className={decidable ? "live-row" : ""}><td><div className="person"><span className="avatar avatar--small">{initialsOf(b.email)}</span><div><strong>{b.email}</strong><small>{b.id}</small></div></div></td><td><strong>{b.service}</strong>{b.purpose && <small className="block">{b.purpose}</small>}</td><td>{fmtDate(parseISO(b.borrowDate))}</td><td><Button variant="secondary" icon="document" onClick={() => onOpenPdf(b.id)}>{b.file || "Surat_Permohonan.pdf"}</Button></td><td><Badge tone={m.tone}>{m.label}</Badge></td><td>{decidable ? <div className="row-actions"><Button variant="secondary" icon="check" onClick={() => onUpdateStatus(b.id, "Disetujui")}>Setujui</Button><Button variant="danger" icon="close" onClick={() => onUpdateStatus(b.id, "Ditolak")}>Tolak</Button></div> : <Badge tone="gray">Sudah diproses</Badge>}</td></tr>; })}
-    </tbody></table></div>{!rows.length && <div className="empty-state"><Icon name="check" size={30} /><h3>Belum ada pengajuan</h3><p>Pengajuan mahasiswa akan muncul di sini.</p></div>}</section>
+    <section className="panel table-panel incoming-only"><div className="panel__title"><div><h2>New Incoming Requests / Pending Validation</h2><p>Validasi pengajuan dan dokumen PDF.</p></div><Badge tone="purple">{pending.length} pending</Badge></div>
+      <div className="table-toolbar table-toolbar--split"><label className="search"><Icon name="search" size={17} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Cari email peminjam, ID, alat, atau keperluan..." /></label><div className="filter-pills">{["Semua", "Menunggu", "Disetujui", "Dipinjam", "Selesai", "Ditolak/Batal"].map((f) => <button key={f} className={filter === f ? "active" : ""} onClick={() => setFilter(f)}>{f}</button>)}</div></div>
+      <div className="table-wrap"><table><thead><tr><th>Peminjam</th><th>Alat</th><th>Tanggal</th><th>Dokumen PDF</th><th>Status</th><th>Aksi</th></tr></thead><tbody>
+      {rows.map((b) => { const m = statusMeta(b.status); const decidable = isPending(b.status); return <tr key={b.id} className={decidable ? "live-row" : ""}><td><div className="person"><span className="avatar avatar--small">{initialsOf(b.email)}</span><div><strong>{b.email}</strong><small>{b.id}</small></div></div></td><td><strong>{b.service}</strong>{b.purpose && <small className="block">{b.purpose}</small>}{b.status === "Ditolak" && b.rejectionReason && <small className="block danger-text">Alasan tolak: {b.rejectionReason}</small>}</td><td>{fmtDate(parseISO(b.borrowDate))}</td><td><Button variant="secondary" icon="document" onClick={() => onOpenPdf(b.id)}>{b.file || "Surat_Permohonan.pdf"}</Button></td><td><Badge tone={m.tone}>{m.label}</Badge></td><td>{decidable ? <div className="row-actions"><Button variant="secondary" icon="check" onClick={() => void onUpdateStatus(b.id, "Disetujui")}>Setujui</Button><Button variant="danger" icon="close" onClick={() => setRejectTarget(b)}>Tolak</Button></div> : <Badge tone="gray">Sudah diproses</Badge>}</td></tr>; })}
+    </tbody></table></div>{!rows.length && <div className="empty-state"><Icon name="check" size={30} /><h3>{borrowings.length ? "Tidak ada pengajuan yang cocok" : "Belum ada pengajuan"}</h3><p>{borrowings.length ? "Coba ubah kata kunci atau filter status." : "Pengajuan mahasiswa akan muncul di sini."}</p></div>}</section>
+    {rejectTarget && <RejectModal borrowing={rejectTarget} onClose={() => setRejectTarget(null)} onConfirm={(reason) => onUpdateStatus(rejectTarget.id, "Ditolak", reason)} />}
   </>;
 }
 
@@ -683,7 +812,7 @@ function PhotoPreviewModal({ photoId, label, loadPhotoUrl, onClose }: { photoId:
   </section></div>;
 }
 
-function QRScanner({ borrowings, catalog, serialMap, handovers, onStatus, onMaintenance, onHandover, onUploadPhoto, onPreviewPhoto }: { borrowings: Borrowing[]; catalog: Service[]; serialMap: Record<string, string>; handovers: HandoverEntry[]; onStatus: (id: string, status: string) => Promise<void>; onMaintenance: (item: MaintenanceItem) => Promise<void>; onHandover: (entry: HandoverEntry) => Promise<void>; onUploadPhoto: (file: File) => Promise<{ ok: boolean; id?: string; filename?: string; error?: string }>; onPreviewPhoto: (photoId: string, label: string) => void }) {
+function QRScanner({ borrowings, catalog, serialMap, handovers, onStatus, onMaintenance, onHandover, onUploadPhoto, onPreviewPhoto, onNotify }: { borrowings: Borrowing[]; catalog: Service[]; serialMap: Record<string, string>; handovers: HandoverEntry[]; onStatus: (id: string, status: string) => Promise<void>; onMaintenance: (item: MaintenanceItem) => Promise<void>; onHandover: (entry: HandoverEntry) => Promise<void>; onUploadPhoto: (file: File) => Promise<{ ok: boolean; id?: string; filename?: string; error?: string }>; onPreviewPhoto: (photoId: string, label: string) => void; onNotify: (msg: string, tone?: ToastTone) => void }) {
   const eligible = borrowings.filter((b) => b.status === "Disetujui" || b.status === "Dipinjam");
   const [targetId, setTargetId] = useState("");
   const [scanned, setScanned] = useState(false);
@@ -696,11 +825,97 @@ function QRScanner({ borrowings, catalog, serialMap, handovers, onStatus, onMain
   const [saveErr, setSaveErr] = useState("");
   const [checks, setChecks] = useState([true, true, true]);
   const [needsMaintenance, setNeedsMaintenance] = useState(false);
+  const [cameraOn, setCameraOn] = useState(false);
+  const [camErr, setCamErr] = useState("");
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const rafRef = useRef<number>(0);
+  const lastWarnRef = useRef<number>(0);
+  const eligibleRef = useRef(eligible);
+  eligibleRef.current = eligible;
+  const serialMapRef = useRef(serialMap);
+  serialMapRef.current = serialMap;
+
   const target = eligible.find((b) => b.id === targetId) ?? eligible[0];
   const svc = target ? catalog.find((s) => s.title === target.service) : undefined;
   const serial = target ? serialMap[target.id] ?? svc?.serials[0] ?? "-" : "-";
   const mode: "out" | "in" = target?.status === "Dipinjam" ? "in" : "out";
   const evidenceComplete = Boolean(condition.trim() && photoFile && checks.every(Boolean));
+
+  const stopCamera = () => {
+    if (rafRef.current) { cancelAnimationFrame(rafRef.current); rafRef.current = 0; }
+    if (streamRef.current) { streamRef.current.getTracks().forEach((t) => t.stop()); streamRef.current = null; }
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setCameraOn(false);
+  };
+
+  useEffect(() => () => stopCamera(), []);
+
+  const startCamera = async () => {
+    setCamErr("");
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCamErr("Browser ini tidak mendukung akses kamera. Gunakan pilihan tiket manual di bawah.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+      streamRef.current = stream;
+      setCameraOn(true);
+      setScanned(false);
+      setDone(null);
+      window.setTimeout(() => {
+        const video = videoRef.current;
+        if (!video) return;
+        video.srcObject = stream;
+        void video.play().catch(() => {});
+        const tick = () => {
+          if (!streamRef.current || !videoRef.current) return;
+          const v = videoRef.current;
+          if (v.readyState === v.HAVE_ENOUGH_DATA && v.videoWidth > 0) {
+            const canvas = canvasRef.current;
+            if (canvas) {
+              canvas.width = v.videoWidth;
+              canvas.height = v.videoHeight;
+              const ctx2d = canvas.getContext("2d", { willReadFrequently: true });
+              if (ctx2d) {
+                ctx2d.drawImage(v, 0, 0, canvas.width, canvas.height);
+                const imgData = ctx2d.getImageData(0, 0, canvas.width, canvas.height);
+                const code = jsQR(imgData.data, imgData.width, imgData.height, { inversionAttempts: "dontInvert" });
+                if (code?.data) {
+                  const raw = code.data.trim();
+                  const upper = raw.toUpperCase();
+                  const pjmMatch = upper.match(/PJM-[A-Z0-9]+/)?.[0];
+                  const found = eligibleRef.current.find((b) =>
+                    b.id.toUpperCase() === upper ||
+                    (pjmMatch && b.id.toUpperCase() === pjmMatch) ||
+                    (serialMapRef.current[b.id] && serialMapRef.current[b.id].toUpperCase() === upper)
+                  );
+                  if (found) {
+                    stopCamera();
+                    setTargetId(found.id);
+                    setScanned(true);
+                    setDone(null);
+                    onNotify(`QR terbaca: ${found.id} (${found.service})`, "success");
+                    return;
+                  }
+                  if (Date.now() - lastWarnRef.current > 2500) {
+                    lastWarnRef.current = Date.now();
+                    setCamErr(`QR "${raw.slice(0, 40)}" tidak ditemukan pada daftar tiket Disetujui/Dipinjam.`);
+                  }
+                }
+              }
+            }
+          }
+          rafRef.current = requestAnimationFrame(tick);
+        };
+        rafRef.current = requestAnimationFrame(tick);
+      }, 60);
+    } catch {
+      setCamErr("Izin kamera ditolak atau kamera tidak tersedia. Gunakan pilihan tiket manual di bawah.");
+      stopCamera();
+    }
+  };
 
   const pickPhoto = (selected?: File) => {
     if (photoPreview) URL.revokeObjectURL(photoPreview);
@@ -712,9 +927,10 @@ function QRScanner({ borrowings, catalog, serialMap, handovers, onStatus, onMain
   };
 
   const reset = () => {
+    stopCamera();
     if (photoPreview) URL.revokeObjectURL(photoPreview);
     setScanned(false); setDone(null); setCondition("Mulus, normal, kelengkapan lengkap");
-    setPhotoFile(null); setPhotoPreview(""); setPhotoName(""); setSaveErr("");
+    setPhotoFile(null); setPhotoPreview(""); setPhotoName(""); setSaveErr(""); setCamErr("");
     setChecks([true, true, true]); setNeedsMaintenance(false);
   };
 
@@ -738,16 +954,24 @@ function QRScanner({ borrowings, catalog, serialMap, handovers, onStatus, onMain
     setSaving(false);
     setDone({ id: target.id, unit: target.service, serial, mode, maint, condition, photo: savedName, photoId: uploaded.id });
   };
-  const status = done ? (done.maint ? "In Maintenance" : done.mode === "out" ? "Dipinjam" : "Dikembalikan") : scanned ? (mode === "out" ? "Menunggu konfirmasi keluar" : "Menunggu konfirmasi masuk") : "Siap dipindai";
+  const status = done ? (done.maint ? "In Maintenance" : done.mode === "out" ? "Dipinjam" : "Dikembalikan") : scanned ? (mode === "out" ? "Menunggu konfirmasi keluar" : "Menunggu konfirmasi masuk") : cameraOn ? "Kamera aktif memindai" : "Siap dipindai";
   const confirming = scanned && !done;
   return <>
-    <div className="section-head admin-head"><div><h2>Scan QR & serah terima</h2><p>Catat foto asli, kelengkapan, dan kondisi sebelum check-out maupun check-in.</p></div><Badge tone={!scanned ? "yellow" : done?.maint ? "red" : done ? "green" : "purple"}>{status}</Badge></div>
+    <div className="section-head admin-head"><div><h2>Scan QR & serah terima</h2><p>Pindai QR tiket asli lewat kamera HP/laptop atau pilih manual, lalu catat bukti foto kondisi fisik.</p></div><Badge tone={!scanned ? (cameraOn ? "purple" : "yellow") : done?.maint ? "red" : done ? "green" : "purple"}>{status}</Badge></div>
     <div className="scanner-layout"><section className="scanner-card"><div className="scanner-card__head"><span><Icon name="scan" /> Scan QR Tiket Peminjaman / Serial Barang</span><i /></div>
-      <div className={`scanner-viewfinder ${scanned ? "scanner-viewfinder--success" : ""}`}><div className="scanner-grid" /><span className="scan-corner scan-corner--tl" /><span className="scan-corner scan-corner--tr" /><span className="scan-corner scan-corner--bl" /><span className="scan-corner scan-corner--br" /><div className="scan-line" />{scanned && <div className="scan-success"><Icon name={confirming ? "scan" : done?.maint ? "settings" : "check"} size={34} /><strong>{confirming ? "QR berhasil dibaca" : status}</strong><span>{confirming ? "Lengkapi bukti kondisi sebelum konfirmasi" : done?.maint ? "Unit dikarantina dan tidak dapat dipinjam" : "Status, foto bukti, dan stok fisik telah diperbarui"}</span></div>}</div>
-      {!scanned && <label className="field" style={{ color: "#e8dcea" }}><span>Pilih tiket untuk dipindai</span><select className="select" value={target?.id ?? ""} onChange={(e) => setTargetId(e.target.value)} disabled={!eligible.length}>{eligible.map((b) => <option key={b.id} value={b.id}>{b.id} · {b.service} · {b.status === "Disetujui" ? "Check-out" : "Check-in"}</option>)}</select></label>}
-      {!scanned && <Button icon="scan" disabled={!target} onClick={() => { setScanned(true); setDone(null); }}>{target ? `Simulasi Scan ${mode === "out" ? "Check-out" : "Check-in"}` : "Tidak ada tiket siap dipindai"}</Button>}
+      <div className={`scanner-viewfinder ${scanned ? "scanner-viewfinder--success" : ""}`}>
+        {cameraOn && <video ref={videoRef} className="scanner-video" playsInline muted />}
+        <canvas ref={canvasRef} style={{ display: "none" }} />
+        <div className="scanner-grid" /><span className="scan-corner scan-corner--tl" /><span className="scan-corner scan-corner--tr" /><span className="scan-corner scan-corner--bl" /><span className="scan-corner scan-corner--br" /><div className="scan-line" />
+        {scanned && <div className="scan-success"><Icon name={confirming ? "scan" : done?.maint ? "settings" : "check"} size={34} /><strong>{confirming ? "QR berhasil dibaca" : status}</strong><span>{confirming ? "Lengkapi bukti kondisi sebelum konfirmasi" : done?.maint ? "Unit dikarantina dan tidak dapat dipinjam" : "Status, foto bukti, dan stok fisik telah diperbarui"}</span></div>}
+      </div>
+      {camErr && <p className="scanner-err">{camErr}</p>}
+      {!scanned && !cameraOn && <Button icon="scan" disabled={!eligible.length} onClick={() => void startCamera()}>{eligible.length ? "Buka Kamera Scan QR" : "Tidak ada tiket siap dipindai"}</Button>}
+      {cameraOn && <Button variant="danger" icon="close" onClick={stopCamera}>Tutup Kamera</Button>}
+      {!scanned && <label className="field" style={{ color: "#e8dcea" }}><span>Atau pilih tiket secara manual</span><select className="select" value={target?.id ?? ""} onChange={(e) => setTargetId(e.target.value)} disabled={!eligible.length}>{eligible.map((b) => <option key={b.id} value={b.id}>{b.id} · {b.service} · {b.status === "Disetujui" ? "Check-out" : "Check-in"}</option>)}</select></label>}
+      {!scanned && <Button variant="secondary" icon="check" disabled={!target} onClick={() => { stopCamera(); setScanned(true); setDone(null); }}>{target ? `Pilih Manual (${mode === "out" ? "Check-out" : "Check-in"})` : "Tidak ada tiket siap dipindai"}</Button>}
       {done && <Button icon="scan" onClick={reset}>Scan Transaksi Berikutnya</Button>}
-      <p className="scanner-hint">Kamera simulasi · Membaca QR tiket atau label serial ItemStock</p></section>
+      <p className="scanner-hint">Kamera langsung (jsQR) · Membaca QR tiket PJM atau nomor seri ItemStock</p></section>
       <section className="panel scan-result"><div className="panel__title"><div><h2>Hasil identifikasi</h2><p>Data tiket dan unit fisik yang dipindai</p></div><Badge tone={!scanned ? "gray" : confirming ? "yellow" : done?.maint ? "red" : "green"}>{!scanned ? "Menunggu QR" : confirming ? "Perlu bukti kondisi" : "Tercatat"}</Badge></div>
         {!scanned || !target && !done ? <div className="scan-empty"><Icon name="scan" size={42} /><strong>Arahkan QR ke area pemindai</strong><span>Data peminjaman akan muncul secara otomatis.</span></div> : <>
           <div className="scan-identity"><span className="avatar">{initialsOf(target?.email ?? "")}</span><div><strong>{done ? done.id : target?.email}</strong><small>{target?.email ?? ""}</small></div></div>
@@ -911,26 +1135,40 @@ function TestSmtpModal({ defaultEmail, onClose, onTest }: { defaultEmail: string
 function AdminConsole({ section, ctx, userEmail }: { section: string; ctx: Ctx; userEmail: string }) {
   const { catalog, stockLevels, maintenance, borrowings, serialMap, audit, users } = ctx;
   const [query, setQuery] = useState("");
+  const [auditQuery, setAuditQuery] = useState("");
+  const [auditModule, setAuditModule] = useState("Semua");
   const [showAddUser, setShowAddUser] = useState(false);
   const [showTestSmtp, setShowTestSmtp] = useState(false);
   const [serviceModal, setServiceModal] = useState<{ open: boolean; item: Service | null }>({ open: false, item: null });
 
   if (section === "services") return <>
     <div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Master alat Perkap</h2><p>Tambah, ubah, hapus alat, serta atur total_stock, available_stock, dan ItemStock fisik.</p></div><div className="row-actions"><Button variant="secondary" icon="download" onClick={() => downloadText("master-alat.csv", "alat,total_stock,available_stock\n" + catalog.map((item) => `${item.title},${item.total},${stockLevels[item.title] ?? item.available}`).join("\n"))}>Ekspor stok</Button><Button icon="plus" onClick={() => setServiceModal({ open: true, item: null })}>Tambah alat baru</Button></div></div>
-    <div className="config-grid">{catalog.map((item) => { const available = stockLevels[item.title] ?? item.available; const statuses = unitStatuses(item, available, maintenance, borrowings, serialMap); return <article className="panel config-card" key={item.id ?? item.title}><div className={`service-icon service-icon--${item.tone}`}><Icon name={item.icon} /></div><div className="config-card__heading"><div><span>{item.category} · {item.time}</span><h3>{item.title}</h3></div><div className="config-card__actions"><button type="button" className="chip-btn" onClick={() => setServiceModal({ open: true, item })} disabled={!item.id}>Edit</button><button type="button" className="chip-btn chip-btn--danger" onClick={() => { if (item.id && window.confirm(`Hapus alat "${item.title}" dari katalog?`)) void ctx.deleteService(item.id); }} disabled={!item.id}>Hapus</button></div></div><div className="stock-config"><div><label>total_stock</label><span><button onClick={() => ctx.editTotal(item.title, -1)}>−</button><strong>{item.total}</strong><button onClick={() => ctx.editTotal(item.title, 1)}>+</button></span></div><div><label>available_stock</label><span><button onClick={() => ctx.adjustStock(item.title, -1)}>−</button><strong>{available}</strong><button onClick={() => ctx.adjustStock(item.title, 1)}>+</button></span></div></div><div className="serial-preview"><div><strong>ItemStock · Nomor seri fisik</strong><Badge tone="gray">{item.serials.length} unit tercatat</Badge></div><p>{item.serials.map((serial) => { const st = statuses[serial] ?? "Tersedia"; return <span className="serial-health" key={serial}><code>{serial}</code><Badge tone={st === "Tersedia" ? "green" : st === "Perawatan" ? "red" : "yellow"}>{st}</Badge></span>; })}</p><Button variant="ghost" icon="plus" onClick={() => { const serial = window.prompt("Nomor seri unit baru (contoh: EPS-006)"); if (serial?.trim()) ctx.addSerial(item.title, serial.trim()); }}>Tambah ItemStock</Button></div></article>; })}</div>
+    <div className="config-grid">{catalog.map((item) => { const available = stockLevels[item.title] ?? item.available; const statuses = unitStatuses(item, available, maintenance, borrowings, serialMap); return <article className="panel config-card" key={item.id ?? item.title}><div className={`service-icon service-icon--${item.tone}`}><Icon name={item.icon} /></div><div className="config-card__heading"><div><span>{item.category} · {item.time}</span><h3>{item.title}</h3></div><div className="config-card__actions"><button type="button" className="chip-btn" onClick={() => setServiceModal({ open: true, item })} disabled={!item.id}>Edit</button><button type="button" className="chip-btn chip-btn--danger" onClick={() => { if (item.id) ctx.askConfirm({ title: "Hapus Alat dari Katalog", message: `Hapus "${item.title}" secara permanen dari daftar peralatan Perkap?`, confirmLabel: "Hapus Alat", danger: true, onConfirm: () => ctx.deleteService(item.id!) }); }} disabled={!item.id}>Hapus</button></div></div><div className="stock-config"><div><label>total_stock</label><span><button onClick={() => ctx.editTotal(item.title, -1)}>−</button><strong>{item.total}</strong><button onClick={() => ctx.editTotal(item.title, 1)}>+</button></span></div><div><label>available_stock</label><span><button onClick={() => ctx.adjustStock(item.title, -1)}>−</button><strong>{available}</strong><button onClick={() => ctx.adjustStock(item.title, 1)}>+</button></span></div></div><div className="serial-preview"><div><strong>ItemStock · Nomor seri fisik</strong><Badge tone="gray">{item.serials.length} unit tercatat</Badge></div><p>{item.serials.map((serial) => { const st = statuses[serial] ?? "Tersedia"; return <span className="serial-health" key={serial}><code>{serial}</code><Badge tone={st === "Tersedia" ? "green" : st === "Perawatan" ? "red" : "yellow"}>{st}</Badge></span>; })}</p><Button variant="ghost" icon="plus" onClick={() => ctx.askPrompt({ title: `Tambah ItemStock · ${item.title}`, label: "Nomor seri unit baru", placeholder: "Contoh: EPS-006", confirmLabel: "Tambah Serial", onSubmit: (serial) => ctx.addSerial(item.title, serial) })}>Tambah ItemStock</Button></div></article>; })}</div>
     {serviceModal.open && <ServiceFormModal initial={serviceModal.item} onClose={() => setServiceModal({ open: false, item: null })} onSave={(payload) => serviceModal.item?.id ? ctx.updateService(serviceModal.item.id, payload) : ctx.createService(payload)} />}
   </>;
 
-  if (section === "audit") return <>
-    <div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Log Aktivitas & Audit Trail</h2><p>Pembaruan inventaris, validasi, handover, dan email dengan timestamp dari PostgreSQL.</p></div><div className="row-actions"><Button variant="secondary" icon="mail" onClick={() => setShowTestSmtp(true)}>Uji Email SMTP</Button><Button variant="secondary" icon="history" onClick={() => void ctx.refresh()} disabled={ctx.loadingData}>{ctx.loadingData ? "Memuat..." : "Muat ulang"}</Button><Button variant="secondary" icon="download" onClick={() => downloadText("audit-perkap.csv", "timestamp,aktor,aktivitas,modul,target\n" + audit.map((a) => `${a.time},${a.actor},${a.activity},${a.module},${a.target}`).join("\n"))}>Ekspor log</Button></div></div>
-    <section className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Timestamp</th><th>Aktor</th><th>Aktivitas</th><th>Modul</th><th>Target</th><th>Status</th></tr></thead><tbody>{audit.map((row, i) => <tr key={i}><td><b>{row.time}</b></td><td>{row.actor}</td><td>{row.activity}</td><td><Badge tone={row.module === "Email Scheduler" ? "purple" : "gray"}>{row.module}</Badge></td><td><code>{row.target}</code></td><td><Badge tone="green">Berhasil</Badge></td></tr>)}</tbody></table></div>{!audit.length && <div className="empty-state"><Icon name="history" size={30} /><h3>{ctx.loadingData ? "Memuat log aktivitas..." : "Belum ada aktivitas"}</h3></div>}</section>
-    {showTestSmtp && <TestSmtpModal defaultEmail={userEmail} onClose={() => setShowTestSmtp(false)} onTest={ctx.testSmtp} />}
-  </>;
+  if (section === "audit") {
+    const modules = ["Semua", ...Array.from(new Set(audit.map((a) => a.module).filter(Boolean)))];
+    const filteredAudit = audit.filter((row) => {
+      const q = auditQuery.trim().toLowerCase();
+      const matchText = !q || row.actor.toLowerCase().includes(q) || row.activity.toLowerCase().includes(q) || row.target.toLowerCase().includes(q) || row.module.toLowerCase().includes(q);
+      return matchText && (auditModule === "Semua" || row.module === auditModule);
+    });
+    return <>
+      <div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Log Aktivitas & Audit Trail</h2><p>Pembaruan inventaris, validasi, handover, dan email dengan timestamp dari PostgreSQL.</p></div><div className="row-actions"><Button variant="secondary" icon="mail" onClick={() => setShowTestSmtp(true)}>Uji Email SMTP</Button><Button variant="secondary" icon="history" onClick={() => void ctx.refresh()} disabled={ctx.loadingData}>{ctx.loadingData ? "Memuat..." : "Muat ulang"}</Button><Button variant="secondary" icon="download" onClick={() => downloadText("audit-perkap.csv", "timestamp,aktor,aktivitas,modul,target\n" + filteredAudit.map((a) => `${a.time},${a.actor},${a.activity},${a.module},${a.target}`).join("\n"))}>Ekspor log</Button></div></div>
+      <section className="panel table-panel">
+        <div className="table-toolbar table-toolbar--split"><label className="search"><Icon name="search" size={17} /><input value={auditQuery} onChange={(e) => setAuditQuery(e.target.value)} placeholder="Cari aktor, aktivitas, atau target..." /></label><div className="filter-pills">{modules.map((m) => <button key={m} className={auditModule === m ? "active" : ""} onClick={() => setAuditModule(m)}>{m}</button>)}</div></div>
+        <div className="table-wrap"><table><thead><tr><th>Timestamp</th><th>Aktor</th><th>Aktivitas</th><th>Modul</th><th>Target</th><th>Status</th></tr></thead><tbody>{filteredAudit.map((row, i) => <tr key={i}><td><b>{row.time}</b></td><td>{row.actor}</td><td>{row.activity}</td><td><Badge tone={row.module === "Email Scheduler" ? "purple" : "gray"}>{row.module}</Badge></td><td><code>{row.target}</code></td><td><Badge tone="green">Berhasil</Badge></td></tr>)}</tbody></table></div>
+        {!filteredAudit.length && <div className="empty-state"><Icon name="history" size={30} /><h3>{ctx.loadingData ? "Memuat log aktivitas..." : audit.length ? "Tidak ada log yang cocok" : "Belum ada aktivitas"}</h3></div>}
+      </section>
+      {showTestSmtp && <TestSmtpModal defaultEmail={userEmail} onClose={() => setShowTestSmtp(false)} onTest={ctx.testSmtp} />}
+    </>;
+  }
 
   const visibleUsers = users.filter((user) => user.name.toLowerCase().includes(query.toLowerCase()) || user.email.toLowerCase().includes(query.toLowerCase()));
   return <>
     <div className="section-head admin-head"><div><Badge tone="purple">SUPER ADMIN PERKAP</Badge><h2>Kelola user</h2><p>Ubah peran, aktifkan/nonaktifkan, atau tambah akses pengguna (tersinkron real-time).</p></div><div className="row-actions"><Button variant="secondary" icon="mail" onClick={() => setShowTestSmtp(true)}>Uji SMTP</Button><Button variant="secondary" icon="history" onClick={() => void ctx.refresh()} disabled={ctx.loadingData}>{ctx.loadingData ? "Memuat..." : "Muat ulang"}</Button><Button icon="plus" onClick={() => setShowAddUser(true)}>Tambah pengguna</Button></div></div>
-    <section className="panel table-panel"><div className="table-toolbar"><label className="search"><Icon name="search" size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Cari nama atau email..." /></label></div><div className="table-wrap"><table><thead><tr><th>Pengguna</th><th>Email</th><th>Peran</th><th>Fakultas / Unit</th><th>Status</th><th>Tindakan</th></tr></thead><tbody>{visibleUsers.map((user) => <tr key={user.email}><td><div className="person"><span className="avatar avatar--small">{initialsOf(user.name || user.email)}</span><strong>{user.name}</strong></div></td><td>{user.email}</td><td><select className="role-select" aria-label={`Ubah peran ${user.email}`} value={user.role} disabled={user.email === userEmail} onChange={(e) => void ctx.changeUserRole(user.email, e.target.value as Role)}><option value="student">Mahasiswa</option><option value="staff">Petugas Perkap</option><option value="admin">Super Admin</option></select></td><td>{user.unit}</td><td><Badge tone={user.active ? "green" : "gray"}>{user.active ? "Aktif" : "Nonaktif"}</Badge></td><td><div className="row-actions"><Button variant="secondary" disabled={user.email === userEmail} onClick={() => ctx.toggleUserActive(user.email, !user.active)}>{user.active ? "Nonaktifkan" : "Aktifkan"}</Button><Button variant="danger" disabled={user.email === userEmail} onClick={() => { if (window.confirm(`Hapus pengguna ${user.email}?`)) ctx.deleteUser(user.email); }}>Hapus</Button></div></td></tr>)}</tbody></table></div>{!visibleUsers.length && <div className="empty-state"><Icon name="users" size={30} /><h3>{ctx.loadingData ? "Memuat data pengguna..." : "Belum ada data pengguna"}</h3>{!ctx.loadingData && <p>Pengguna baru akan muncul otomatis setelah login Google pertama kali atau ditambahkan lewat tombol Tambah pengguna.</p>}</div>}</section>
+    <section className="panel table-panel"><div className="table-toolbar"><label className="search"><Icon name="search" size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Cari nama atau email..." /></label></div><div className="table-wrap"><table><thead><tr><th>Pengguna</th><th>Email</th><th>Peran</th><th>Fakultas / Unit</th><th>Status</th><th>Tindakan</th></tr></thead><tbody>{visibleUsers.map((user) => <tr key={user.email}><td><div className="person"><span className="avatar avatar--small">{initialsOf(user.name || user.email)}</span><strong>{user.name}</strong></div></td><td>{user.email}</td><td><select className="role-select" aria-label={`Ubah peran ${user.email}`} value={user.role} disabled={user.email === userEmail} onChange={(e) => void ctx.changeUserRole(user.email, e.target.value as Role)}><option value="student">Mahasiswa</option><option value="staff">Petugas Perkap</option><option value="admin">Super Admin</option></select></td><td>{user.unit}</td><td><Badge tone={user.active ? "green" : "gray"}>{user.active ? "Aktif" : "Nonaktif"}</Badge></td><td><div className="row-actions"><Button variant="secondary" disabled={user.email === userEmail} onClick={() => ctx.toggleUserActive(user.email, !user.active)}>{user.active ? "Nonaktifkan" : "Aktifkan"}</Button><Button variant="danger" disabled={user.email === userEmail} onClick={() => ctx.askConfirm({ title: "Hapus Pengguna", message: `Hapus akses pengguna ${user.email} dari database Perkap?`, confirmLabel: "Hapus Pengguna", danger: true, onConfirm: () => ctx.deleteUser(user.email) })}>Hapus</Button></div></td></tr>)}</tbody></table></div>{!visibleUsers.length && <div className="empty-state"><Icon name="users" size={30} /><h3>{ctx.loadingData ? "Memuat data pengguna..." : "Belum ada data pengguna"}</h3>{!ctx.loadingData && <p>Pengguna baru akan muncul otomatis setelah login Google pertama kali atau ditambahkan lewat tombol Tambah pengguna.</p>}</div>}</section>
     {showAddUser && <AddUserModal onClose={() => setShowAddUser(false)} onAdd={ctx.createUser} />}
     {showTestSmtp && <TestSmtpModal defaultEmail={userEmail} onClose={() => setShowTestSmtp(false)} onTest={ctx.testSmtp} />}
   </>;
@@ -969,13 +1207,13 @@ function Dashboard({ realRole, userEmail, onLogout, ctx }: { realRole: Role; use
   const trackedSvc = tracked ? catalog.find((s) => s.title === tracked.service) ?? catalog[0] : undefined;
 
   const studentContent = active === "request" ? <StudentRequestForm service={selectedService} catalog={catalog} borrowings={borrowings} mine={mine} onBack={() => setActive("catalog")} onSubmit={(purpose, file, date) => ctx.submit(selectedService, purpose, file, date)} onDone={(id) => { setTrackId(id); setShowSyncToast(true); setActive("tracking"); }} />
-    : active === "tracking" && tracked && trackedSvc ? <StudentTracking b={tracked} svc={trackedSvc} serial={serialMap[tracked.id] ?? trackedSvc.serials[0]} onOpenPdf={ctx.openDocument} onBack={() => setActive("history")} />
+    : active === "tracking" && tracked && trackedSvc ? <StudentTracking b={tracked} svc={trackedSvc} serial={serialMap[tracked.id] ?? trackedSvc.serials[0]} onOpenPdf={ctx.openDocument} onCancel={(loan) => ctx.askConfirm({ title: `Batalkan Pengajuan #${loan.id}`, message: `Batalkan pengajuan ${loan.service}? Stok unit akan langsung dikembalikan ke katalog.`, confirmLabel: "Ya, Batalkan", danger: true, onConfirm: () => ctx.cancelBorrowing(loan.id) })} onBack={() => setActive("history")} />
     : active === "history" || active === "tracking" ? <StudentHistory mine={mine} catalog={catalog} serialMap={serialMap} onView={(id) => { setTrackId(id); setActive("tracking"); }} />
     : active === "notifications" ? <StudentNotifications mine={mine} />
     : <StudentCatalog services={catalog} stockLevels={stockLevels} onApply={(s) => { setSelectedService(s); setActive("request"); }} />;
 
   const staffContent = active === "loans" ? <ActiveLoans borrowings={borrowings} catalog={catalog} serialMap={serialMap} onFollowup={(email, id) => setFollowup({ email, id })} />
-    : active === "scanner" ? <QRScanner borrowings={borrowings} catalog={catalog} serialMap={serialMap} handovers={handovers} onStatus={ctx.setStatus} onMaintenance={ctx.addMaintenance} onHandover={ctx.addHandover} onUploadPhoto={ctx.uploadPhoto} onPreviewPhoto={(id, label) => setPhotoPreview({ id, label })} />
+    : active === "scanner" ? <QRScanner borrowings={borrowings} catalog={catalog} serialMap={serialMap} handovers={handovers} onStatus={ctx.setStatus} onMaintenance={ctx.addMaintenance} onHandover={ctx.addHandover} onUploadPhoto={ctx.uploadPhoto} onPreviewPhoto={(id, label) => setPhotoPreview({ id, label })} onNotify={ctx.notify} />
     : active === "maintenance" ? <MaintenancePanel items={maintenance} onUpdate={ctx.updateMaintenance} onResolve={ctx.resolveMaintenance} onPreviewPhoto={(id, label) => setPhotoPreview({ id, label })} />
     : active === "inventory" ? <InventoryStock catalog={catalog} stockLevels={stockLevels} maintenance={maintenance} borrowings={borrowings} serialMap={serialMap} />
     : active === "reports" ? <Reports borrowings={borrowings} catalog={catalog} handovers={handovers} stockLevels={stockLevels} onPreviewPhoto={(id, label) => setPhotoPreview({ id, label })} />
@@ -987,7 +1225,7 @@ function Dashboard({ realRole, userEmail, onLogout, ctx }: { realRole: Role; use
       <Sidebar role={role} active={active} items={roleNav[role]} collapsed={collapsed} onToggle={() => setCollapsed(!collapsed)} onSelect={navigate} onLogout={onLogout} userEmail={userEmail} />
       <button className="mobile-overlay" onClick={() => setMobileOpen(false)} aria-label="Tutup navigasi" />
       <div className="app-main">
-        <Header eyebrow={`PERKAP / ${roleLabels[role]}`} title={titles[active] ?? ""} initials={initialsOf(userEmail)} alert={role === "student" ? mine.length > 0 : pendingCount > 0} onMenu={() => setMobileOpen(true)} onHelp={() => { window.location.href = "mailto:perkap@unika.ac.id?subject=Bantuan Portal Perkap"; }} onNotification={() => role === "student" ? setActive("notifications") : role === "staff" ? (pendingCount ? setActive("validation") : window.alert("Tidak ada notifikasi operasional baru.")) : setActive("audit")} />
+        <Header eyebrow={`PERKAP / ${roleLabels[role]}`} title={titles[active] ?? ""} initials={initialsOf(userEmail)} alert={role === "student" ? mine.length > 0 : pendingCount > 0} onMenu={() => setMobileOpen(true)} onHelp={() => { window.location.href = "mailto:perkap@unika.ac.id?subject=Bantuan Portal Perkap"; }} onNotification={() => role === "student" ? setActive("notifications") : role === "staff" ? (pendingCount ? setActive("validation") : ctx.notify("Tidak ada notifikasi operasional baru.", "info")) : setActive("audit")} />
         <main className="content">{role === "student" ? studentContent : role === "staff" ? staffContent : <AdminConsole section={active} ctx={ctx} userEmail={userEmail} />}</main>
         {realRole === "admin" && <div className="role-switcher"><span>Pratinjau portal:</span>{(Object.keys(roleLabels) as Role[]).map((item) => <button className={item === role ? "active" : ""} onClick={() => setView(item)} key={item}>{roleLabels[item]}</button>)}</div>}
       </div>
@@ -1020,6 +1258,18 @@ export default function App() {
   const [files, setFiles] = useState<Record<string, string>>({});
   const [photoUrls, setPhotoUrls] = useState<Record<string, string>>({});
   const [assign, setAssign] = useState<Record<string, string>>({});
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [confirmSpec, setConfirmSpec] = useState<ConfirmSpec | null>(null);
+  const [promptSpec, setPromptSpec] = useState<PromptSpec | null>(null);
+  const toastSeq = useRef(1);
+
+  const notify = (message: string, tone: ToastTone = "info") => {
+    const id = toastSeq.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
+    window.setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 4200);
+  };
+  const askConfirm = (spec: ConfirmSpec) => setConfirmSpec(spec);
+  const askPrompt = (spec: PromptSpec) => setPromptSpec(spec);
 
   const authHeaders = (json = false): Record<string, string> => ({
     ...(json ? { "Content-Type": "application/json" } : {}),
@@ -1123,9 +1373,10 @@ export default function App() {
     try {
       const res = await fetch(`${API}/services/${svc.id}`, { method: "PUT", headers: authHeaders(true), body: JSON.stringify({ available: nextAvailable }) });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { window.alert(data.message || "Gagal memperbarui stok tersedia."); return; }
+      if (!res.ok) { notify(data.message || "Gagal memperbarui stok tersedia.", "error"); return; }
       await refreshData();
-    } catch { window.alert("Gagal terhubung ke server backend."); }
+      notify(`Stok tersedia ${service} diperbarui (${nextAvailable}).`, "success");
+    } catch { notify("Gagal terhubung ke server backend.", "error"); }
   };
 
   const editTotal = async (service: string, delta: number) => {
@@ -1136,9 +1387,10 @@ export default function App() {
     try {
       const res = await fetch(`${API}/services/${svc.id}`, { method: "PUT", headers: authHeaders(true), body: JSON.stringify({ total: nextTotal }) });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { window.alert(data.message || "Gagal memperbarui total stok."); return; }
+      if (!res.ok) { notify(data.message || "Gagal memperbarui total stok.", "error"); return; }
       await refreshData();
-    } catch { window.alert("Gagal terhubung ke server backend."); }
+      notify(`Total stok ${service} diperbarui (${nextTotal}).`, "success");
+    } catch { notify("Gagal terhubung ke server backend.", "error"); }
   };
 
   const addSerial = async (service: string, serial: string) => {
@@ -1147,9 +1399,10 @@ export default function App() {
     try {
       const res = await fetch(`${API}/services/${svc.id}/serials`, { method: "POST", headers: authHeaders(true), body: JSON.stringify({ serial }) });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { window.alert(data.message || "Gagal menambah nomor seri."); return; }
+      if (!res.ok) { notify(data.message || "Gagal menambah nomor seri.", "error"); return; }
       await refreshData();
-    } catch { window.alert("Gagal terhubung ke server backend."); }
+      notify(`Nomor seri ${serial.toUpperCase()} ditambahkan.`, "success");
+    } catch { notify("Gagal terhubung ke server backend.", "error"); }
   };
 
   const submit = async (service: string, purpose: string, file: File, borrowDate: string): Promise<{ id?: string; error?: string }> => {
@@ -1179,7 +1432,7 @@ export default function App() {
       if (!res.ok) {
         tab?.close();
         const err = await res.json().catch(() => ({}));
-        window.alert(err.message || "Dokumen PDF tidak tersedia di database untuk pengajuan ini.");
+        notify(err.message || "Dokumen PDF tidak tersedia di database untuk pengajuan ini.", "error");
         return;
       }
       const blob = await res.blob();
@@ -1189,21 +1442,40 @@ export default function App() {
       else window.open(url, "_blank");
     } catch {
       tab?.close();
-      window.alert("Gagal mengunduh dokumen PDF dari server.");
+      notify("Gagal mengunduh dokumen PDF dari server.", "error");
     }
   };
 
-  const setStatus = async (id: string, status: string) => {
+  const setStatus = async (id: string, status: string, reason?: string) => {
     try {
       const res = await fetch(`${API}/borrowings/${encodeURIComponent(id)}/status`, {
         method: "PUT",
         headers: authHeaders(true),
-        body: JSON.stringify({ status }),
+        body: JSON.stringify(reason ? { status, reason } : { status }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { window.alert(data.message || "Gagal memperbarui status peminjaman."); return; }
+      if (!res.ok) { notify(data.message || "Gagal memperbarui status peminjaman.", "error"); return; }
       await refreshData();
-    } catch { window.alert("Gagal terhubung ke server backend."); }
+      notify(
+        status === "Disetujui" || status === "Ditolak"
+          ? `Status #${id} → ${status}${data.emailSent ? " (email notifikasi terkirim)" : ""}.`
+          : `Status #${id} → ${status}.`,
+        "success"
+      );
+    } catch { notify("Gagal terhubung ke server backend.", "error"); }
+  };
+
+  const cancelBorrowing = async (id: string) => {
+    try {
+      const res = await fetch(`${API}/borrowings/${encodeURIComponent(id)}/cancel`, {
+        method: "POST",
+        headers: authHeaders(true),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { notify(data.message || "Gagal membatalkan pengajuan.", "error"); return; }
+      await refreshData();
+      notify(`Pengajuan #${id} dibatalkan dan stok dikembalikan.`, "info");
+    } catch { notify("Gagal terhubung ke server backend.", "error"); }
   };
 
   const addMaintenance = async (item: MaintenanceItem) => {
@@ -1214,9 +1486,10 @@ export default function App() {
         body: JSON.stringify({ serial: item.serial, item: item.item, issue: item.issue, photo: item.photo, photoId: item.photoId, loanId: item.loanId }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { window.alert(data.message || "Gagal mencatat maintenance."); return; }
+      if (!res.ok) { notify(data.message || "Gagal mencatat maintenance.", "error"); return; }
       await refreshData();
-    } catch { window.alert("Gagal terhubung ke server backend."); }
+      notify(`Unit ${item.serial} dimasukkan ke karantina maintenance.`, "info");
+    } catch { notify("Gagal terhubung ke server backend.", "error"); }
   };
 
   const updateMaintenance = async (serial: string, status: MaintenanceItem["status"]) => {
@@ -1227,9 +1500,10 @@ export default function App() {
         body: JSON.stringify({ status }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { window.alert(data.message || "Gagal memperbarui status maintenance."); return; }
+      if (!res.ok) { notify(data.message || "Gagal memperbarui status maintenance.", "error"); return; }
       await refreshData();
-    } catch { window.alert("Gagal terhubung ke server backend."); }
+      notify(`Status maintenance ${serial} → ${status}.`, "success");
+    } catch { notify("Gagal terhubung ke server backend.", "error"); }
   };
 
   const resolveMaintenance = async (serial: string) => {
@@ -1239,9 +1513,10 @@ export default function App() {
         headers: authHeaders(true),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { window.alert(data.message || "Gagal menyelesaikan maintenance."); return; }
+      if (!res.ok) { notify(data.message || "Gagal menyelesaikan maintenance.", "error"); return; }
       await refreshData();
-    } catch { window.alert("Gagal terhubung ke server backend."); }
+      notify(`Perbaikan ${serial} selesai, unit kembali tersedia.`, "success");
+    } catch { notify("Gagal terhubung ke server backend.", "error"); }
   };
 
   const addHandover = async (entry: HandoverEntry) => {
@@ -1252,9 +1527,10 @@ export default function App() {
         body: JSON.stringify({ id: entry.id, unit: entry.unit, activity: entry.activity, condition: entry.condition, photo: entry.photo, photoId: entry.photoId }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { window.alert(data.message || "Gagal mencatat handover."); return; }
+      if (!res.ok) { notify(data.message || "Gagal mencatat handover.", "error"); return; }
       await refreshData();
-    } catch { window.alert("Gagal terhubung ke server backend."); }
+      notify(`Serah terima #${entry.id} (${entry.activity}) tersimpan.`, "success");
+    } catch { notify("Gagal terhubung ke server backend.", "error"); }
   };
 
   const uploadPhoto = async (file: File): Promise<{ ok: boolean; id?: string; filename?: string; error?: string }> => {
@@ -1289,6 +1565,7 @@ export default function App() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) return { ok: false, error: data.message || "Gagal menambah alat baru." };
       await refreshData();
+      notify(`Alat "${payload.title}" berhasil ditambahkan ke katalog.`, "success");
       return { ok: true };
     } catch { return { ok: false, error: "Gagal terhubung ke server backend." }; }
   };
@@ -1299,6 +1576,7 @@ export default function App() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) return { ok: false, error: data.message || "Gagal memperbarui alat." };
       await refreshData();
+      notify(`Detail "${payload.title}" berhasil diperbarui.`, "success");
       return { ok: true };
     } catch { return { ok: false, error: "Gagal terhubung ke server backend." }; }
   };
@@ -1307,9 +1585,10 @@ export default function App() {
     try {
       const res = await fetch(`${API}/services/${id}`, { method: "DELETE", headers: authHeaders() });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { window.alert(data.message || "Gagal menghapus alat."); return; }
+      if (!res.ok) { notify(data.message || "Gagal menghapus alat.", "error"); return; }
       await refreshData();
-    } catch { window.alert("Gagal terhubung ke server backend."); }
+      notify("Alat berhasil dihapus dari katalog.", "success");
+    } catch { notify("Gagal terhubung ke server backend.", "error"); }
   };
 
   const createUser = async (user: { email: string; name: string; unit: string; role: Role }): Promise<{ ok: boolean; error?: string }> => {
@@ -1318,6 +1597,7 @@ export default function App() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) return { ok: false, error: data.message || "Gagal menambah pengguna." };
       await refreshData();
+      notify(`Pengguna ${user.email} ditambahkan.`, "success");
       return { ok: true };
     } catch { return { ok: false, error: "Gagal terhubung ke server backend." }; }
   };
@@ -1330,9 +1610,10 @@ export default function App() {
         body: JSON.stringify({ role }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { window.alert(data.message || "Gagal mengubah peran pengguna."); return; }
+      if (!res.ok) { notify(data.message || "Gagal mengubah peran pengguna.", "error"); return; }
       await refreshData();
-    } catch { window.alert("Gagal terhubung ke server backend."); }
+      notify(`Peran ${targetEmail} diubah menjadi ${roleLabels[role]}.`, "success");
+    } catch { notify("Gagal terhubung ke server backend.", "error"); }
   };
 
   const toggleUserActive = async (targetEmail: string, active: boolean) => {
@@ -1343,9 +1624,10 @@ export default function App() {
         body: JSON.stringify({ active }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { window.alert(data.message || "Gagal mengubah status pengguna."); return; }
+      if (!res.ok) { notify(data.message || "Gagal mengubah status pengguna.", "error"); return; }
       await refreshData();
-    } catch { window.alert("Gagal terhubung ke server backend."); }
+      notify(`Akun ${targetEmail} ${active ? "diaktifkan" : "dinonaktifkan"}.`, "success");
+    } catch { notify("Gagal terhubung ke server backend.", "error"); }
   };
 
   const deleteUser = async (targetEmail: string) => {
@@ -1355,9 +1637,10 @@ export default function App() {
         headers: authHeaders(),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) { window.alert(data.message || "Gagal menghapus pengguna."); return; }
+      if (!res.ok) { notify(data.message || "Gagal menghapus pengguna.", "error"); return; }
       await refreshData();
-    } catch { window.alert("Gagal terhubung ke server backend."); }
+      notify(`Pengguna ${targetEmail} dihapus.`, "success");
+    } catch { notify("Gagal terhubung ke server backend.", "error"); }
   };
 
   const sendFollowup = async (loanId: string, to: string, subject: string, message: string): Promise<{ ok: boolean; sent?: boolean; error?: string }> => {
@@ -1393,7 +1676,12 @@ export default function App() {
   };
 
   const serialMap = assign;
-  const ctx: Ctx = { catalog, borrowings, stockLevels, maintenance, handovers, audit, users, loadingData, files, serialMap, refresh: () => refreshData(), submit, setStatus, openDocument, uploadPhoto, loadPhotoUrl, addMaintenance, updateMaintenance, resolveMaintenance, adjustStock, editTotal, addSerial, createService, updateService, deleteService, addHandover, createUser, changeUserRole, toggleUserActive, deleteUser, sendFollowup, testSmtp, log };
+  const ctx: Ctx = { catalog, borrowings, stockLevels, maintenance, handovers, audit, users, loadingData, files, serialMap, refresh: () => refreshData(), notify, askConfirm, askPrompt, submit, setStatus, cancelBorrowing, openDocument, uploadPhoto, loadPhotoUrl, addMaintenance, updateMaintenance, resolveMaintenance, adjustStock, editTotal, addSerial, createService, updateService, deleteService, addHandover, createUser, changeUserRole, toggleUserActive, deleteUser, sendFollowup, testSmtp, log };
 
-  return session ? <Dashboard realRole={session.role} userEmail={session.email} onLogout={handleLogout} ctx={ctx} /> : <Login onLogin={handleLogin} />;
+  return <>
+    {session ? <Dashboard realRole={session.role} userEmail={session.email} onLogout={handleLogout} ctx={ctx} /> : <Login onLogin={handleLogin} />}
+    <ToastStack items={toasts} onClose={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
+    {confirmSpec && <ConfirmModal spec={confirmSpec} onClose={() => setConfirmSpec(null)} />}
+    {promptSpec && <PromptModal spec={promptSpec} onClose={() => setPromptSpec(null)} />}
+  </>;
 }
